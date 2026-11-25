@@ -9,6 +9,7 @@ from core.websocket import manager
 from db.database import DATABASE_URL, SessionLocal
 from models.realtime_event import RealtimeEvent
 from models.squad import Squad
+from services.discussion_pushes import dispatch_discussion_pushes
 from services.notifications import PushRetryableError, send_durable_push
 
 logger = logging.getLogger(__name__)
@@ -311,19 +312,47 @@ async def realtime_relay_loop(
                 for e in events:
                     event_id = e["id"]
                     try:
-                        payload = e["payload"]
+                        payload = e["payload"] or {}
                         public_payload = {
                             key: value
                             for key, value in payload.items()
                             if not key.startswith("push_")
                         }
-                        await manager.broadcast_to_squad(e["squad_id"], public_payload)
+                        event_type = payload.get("type")
+                        push_kind = payload.get("push_kind")
                         all_terminal = True
-                        if (
-                            payload.get("type") == "REFRESH_SQUAD"
+
+                        if push_kind == "photo_comment_v1":
+                            if event_type == "PHOTO_COMMENT":
+                                await manager.broadcast_to_squad(e["squad_id"], public_payload)
+                                all_terminal = await asyncio.to_thread(
+                                    dispatch_discussion_pushes, event_id
+                                )
+                            else:
+                                # Private kind on an unexpected public type: no
+                                # broadcast and no acknowledgement.
+                                all_terminal = False
+                        elif push_kind == "apero_invitation_v1" or event_type == "APERO_INVITATION":
+                            # Invitations never broadcast; T05 owns their handler.
+                            # Until then dispatch_discussion_pushes keeps them pending.
+                            all_terminal = await asyncio.to_thread(
+                                dispatch_discussion_pushes, event_id
+                            )
+                        elif event_type == "PHOTO_COMMENT" and not push_kind:
+                            # Historical PHOTO_COMMENT: WebSocket only, no push replay.
+                            await manager.broadcast_to_squad(e["squad_id"], public_payload)
+                        elif (
+                            event_type == "REFRESH_SQUAD"
                             and payload.get("action") == "CREATE"
                         ):
+                            await manager.broadcast_to_squad(e["squad_id"], public_payload)
                             all_terminal = await asyncio.to_thread(dispatch_pushes, event_id)
+                        elif push_kind is not None:
+                            # Unknown private push kind: never broadcast or acknowledge.
+                            all_terminal = False
+                        else:
+                            await manager.broadcast_to_squad(e["squad_id"], public_payload)
+
                         if not all_terminal:
                             # Some recipients are still pending: keep the event
                             # undispatched and retry only those, with backoff.
