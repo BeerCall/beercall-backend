@@ -58,21 +58,46 @@ class PushRetryableError(RuntimeError):
         self.category = category
 
 
-def send_durable_push(token: str, event_id: str) -> PushOutcome:
+def send_durable_push(
+    token: str,
+    event_id: str,
+    *,
+    title: Optional[str] = None,
+    body: Optional[str] = None,
+    data: Optional[dict] = None,
+) -> PushOutcome:
     """Send one durable push and classify the Firebase result per recipient.
 
-    Raises PushRetryableError for errors that may resolve later. Permanent
-    request rejections are returned as PushOutcome(rejected) without touching
-    the stored token.
+    Defaults reproduce the historical CREATE message exactly. New messages may
+    provide a title, body and data; all data values are serialized as strings and
+    the event_id is preserved. Raises PushRetryableError for errors that may
+    resolve later. Permanent request rejections are returned as
+    PushOutcome(rejected) without touching the stored token.
     """
     if not FIREBASE_ENABLED:
         raise PushRetryableError("firebase_disabled", "Firebase is disabled; notification remains queued")
+    is_new_message = title is not None or body is not None or data is not None
+    effective_title = title if title is not None else "Nouveau Beer Call ! 🍻"
+    effective_body = body if body is not None else "Un apéro t'attend !"
+    payload_data = {"event_id": str(event_id)}
+    if data:
+        payload_data.update({str(key): str(value) for key, value in data.items()})
+        payload_data["event_id"] = str(event_id)
+    webpush = None
+    if is_new_message:
+        webpush = messaging.WebpushConfig(
+            notification=messaging.WebpushNotification(
+                tag=str(event_id),
+                renotify=False,
+            )
+        )
     try:
         messaging.send(messaging.Message(
             notification=messaging.Notification(
-                title="Nouveau Beer Call ! 🍻", body="Un apéro t'attend !"
+                title=effective_title, body=effective_body
             ),
-            data={"event_id": event_id},
+            data=payload_data,
+            webpush=webpush,
             token=token,
         ))
     except messaging.UnregisteredError:
