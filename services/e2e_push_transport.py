@@ -2,17 +2,19 @@
 
 This module is inert unless all of the following hold at process start:
 
-* ``PUSH_SINK_SECRET`` is present and valid (the disposable sink secret);
+* ``PUSH_SINK_SECRET`` is present exactly as configured (never trimmed) and
+  valid ASCII printable;
 * ``APP_ENV`` is exactly ``test``;
-* ``FIREBASE_CREDENTIALS_PATH`` is empty;
-* ``E2E_PUSH_SINK_URL``, when set, is exactly the literal sink URL.
+* ``FIREBASE_CREDENTIALS_PATH`` is absent or exactly empty;
+* ``E2E_PUSH_SINK_URL`` is absent or exactly empty, or exactly the literal URL.
 
-Any sink indication outside that frame raises :class:`SinkConfigurationError`
-during import, before Firebase credentials could be initialized. The transport
-always posts to the literal ``http://notification-sink:8766/deliver`` URL: an
-environment value can only confirm it, never redirect the request. Redirects
-and environment proxies are disabled, responses are size-bounded and the
-network timeout is finite.
+Values are never trimmed: a whitespace-only or space-padded value is invalid
+configuration, not an absence. Any sink indication outside that frame raises
+:class:`SinkConfigurationError` during import, before Firebase credentials could
+be initialized. The transport always posts to the literal
+``http://notification-sink:8766/deliver`` URL: an environment value can only
+confirm it, never redirect the request. Redirects and environment proxies are
+disabled, responses are size-bounded and the network timeout is finite.
 
 The module never imports ``services.notifications`` to avoid a cycle and only
 returns or raises closed categories. It never logs the secret, token, request
@@ -74,29 +76,30 @@ def _read_secret() -> str | None:
     raw = os.environ.get(SINK_SECRET_ENV)
     if raw is None or raw == "":
         return None
-    secret = raw.strip()
+    # Never trim: the sink hashes the exact raw value, including any space,
+    # control character or non-ASCII byte, so those values are invalid here.
     if (
-        not secret
-        or len(secret) > 512
-        or not secret.isascii()
-        or any(ord(char) < 33 or ord(char) == 127 for char in secret)
+        len(raw) > 512
+        or not raw.isascii()
+        or any(ord(char) < 33 or ord(char) == 127 for char in raw)
     ):
         raise SinkConfigurationError("E2E push capture secret is malformed")
-    return secret
+    return raw
 
 
 def _validate_url() -> None:
     raw = os.environ.get(SINK_URL_ENV)
-    if raw is None or not raw.strip():
+    if raw is None or raw == "":
         return
-    if raw.strip() != SINK_URL:
+    if raw != SINK_URL:
         raise SinkConfigurationError(
             "E2E push capture URL must be the literal sink URL"
         )
 
 
 def _load_configuration() -> tuple[bool, str | None]:
-    url_present = bool(os.environ.get(SINK_URL_ENV, "").strip())
+    raw_url = os.environ.get(SINK_URL_ENV)
+    url_present = raw_url is not None and raw_url != ""
     secret = _read_secret()
     if secret is None:
         if url_present:
@@ -105,11 +108,12 @@ def _load_configuration() -> tuple[bool, str | None]:
             )
         return False, None
     _validate_url()
-    if os.environ.get("APP_ENV", "").strip() != "test":
+    if os.environ.get("APP_ENV") != "test":
         raise SinkConfigurationError("E2E push capture requires APP_ENV=test")
-    if os.environ.get("FIREBASE_CREDENTIALS_PATH", "").strip():
+    credentials = os.environ.get("FIREBASE_CREDENTIALS_PATH")
+    if credentials is not None and credentials != "":
         raise SinkConfigurationError(
-            "E2E push capture requires an empty FIREBASE_CREDENTIALS_PATH"
+            "E2E push capture requires an absent or empty FIREBASE_CREDENTIALS_PATH"
         )
     return True, secret
 
