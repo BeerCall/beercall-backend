@@ -3,9 +3,11 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from db.database import SessionLocal
+from models.apero import Apero
 from models.photo_comment import ProofPhotoComment
 from models.realtime_event import RealtimeEvent
 from models.squad import Squad
+from models.user import User
 from services.notifications import PushRetryableError, send_durable_push
 
 logger = logging.getLogger(__name__)
@@ -25,8 +27,115 @@ def _parse_utc(value: object) -> Optional[datetime]:
     return parsed.astimezone(timezone.utc)
 
 
+def _strict_positive_id(value: object) -> Optional[int]:
+    if type(value) is int and value > 0:
+        return value
+    return None
+
+
 def _normalized(value: object) -> str:
     return str(value)
+
+
+def _valid_rejected(rejected: object) -> bool:
+    if not isinstance(rejected, dict):
+        return False
+    for key, value in rejected.items():
+        if isinstance(key, int) and not isinstance(key, bool):
+            normalized_key = key
+        elif isinstance(key, str) and key.isdigit():
+            normalized_key = int(key)
+        else:
+            return False
+        if normalized_key <= 0 or not isinstance(value, str) or not value:
+            return False
+    return True
+
+
+def _valid_envelope(payload: dict, event_id: object) -> Optional[dict]:
+    """Return validated envelope fields, or None when the event must stay pending."""
+    if payload.get("type") != "PHOTO_COMMENT" or payload.get("action") != "CREATE":
+        return None
+    if "push_recipients" not in payload or not isinstance(payload.get("push_recipients"), list):
+        return None
+    recipients = payload.get("push_recipients")
+    validated_recipients = []
+    for user_id in recipients:
+        parsed = _strict_positive_id(user_id)
+        if parsed is None:
+            return None
+        validated_recipients.append(parsed)
+    if len(set(validated_recipients)) != len(validated_recipients):
+        return None
+
+    completed = payload.get("push_completed", [])
+    if not isinstance(completed, list):
+        return None
+    validated_completed = []
+    for user_id in completed:
+        parsed = _strict_positive_id(user_id)
+        if parsed is None:
+            return None
+        validated_completed.append(parsed)
+
+    rejected = payload.get("push_rejected", {})
+    if not _valid_rejected(rejected):
+        return None
+
+    completed_set = set(validated_completed)
+    rejected_set = {int(key) for key in rejected}
+    recipient_set = set(validated_recipients)
+    if completed_set & rejected_set:
+        return None
+    if not completed_set <= recipient_set or not rejected_set <= recipient_set:
+        return None
+
+    not_after = _parse_utc(payload.get("push_not_after"))
+    if not_after is None:
+        return None
+
+    message = payload.get("push_message")
+    if not isinstance(message, dict):
+        return None
+    title = message.get("title")
+    body = message.get("body")
+    data = message.get("data")
+    if not isinstance(title, str) or not title:
+        return None
+    if not isinstance(body, str) or not body:
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    comment_id = _strict_positive_id(payload.get("comment_id"))
+    beer_call_id = _strict_positive_id(payload.get("beer_call_id"))
+    photo_owner_id = _strict_positive_id(payload.get("photo_owner_id"))
+    if comment_id is None or beer_call_id is None or photo_owner_id is None:
+        return None
+
+    expected_data = {
+        "type": "photo_comment",
+        "comment_id": str(comment_id),
+        "beer_call_id": str(beer_call_id),
+        "photo_owner_id": str(photo_owner_id),
+        "event_id": str(event_id),
+    }
+    for key, expected in expected_data.items():
+        if _normalized(data.get(key)) != expected:
+            return None
+
+    return {
+        "recipients": validated_recipients,
+        "completed": validated_completed,
+        "rejected": dict(rejected),
+        "not_after": not_after,
+        "title": title,
+        "body": body,
+        "data": data,
+        "comment_id": comment_id,
+        "beer_call_id": beer_call_id,
+        "photo_owner_id": photo_owner_id,
+    }
 
 
 def _mark_all_rejected(db, event: RealtimeEvent, payload: dict, recipients: list,
@@ -51,7 +160,8 @@ def dispatch_discussion_pushes(event_id: object) -> bool:
     validates the next recipient under that lock. The local attempted set bounds
     this invocation to one attempt per recipient; it never replaces the lock or
     the fresh read. Returns True only when every recipient is terminal. A
-    transient recipient stays pending, and unsupported kinds stay pending.
+    transient recipient stays pending, and unsupported/invalid envelopes stay
+    pending.
     """
     attempted: set[str] = set()
 
@@ -71,12 +181,38 @@ def dispatch_discussion_pushes(event_id: object) -> bool:
                 # Unknown or not-yet-supported kinds stay pending, never acknowledged.
                 return False
 
-            recipients = list(payload.get("push_recipients") or [])
+            envelope = _valid_envelope(payload, event.id)
+            if envelope is None:
+                logger.warning("Push event %s has an invalid photo_comment_v1 envelope; kept pending", event_id)
+                return False
+
+            recipients = envelope["recipients"]
+
+            comment = db.get(ProofPhotoComment, envelope["comment_id"])
+            if comment is None:
+                return _mark_all_rejected(db, event, payload, recipients, envelope["completed"],
+                                          dict(envelope["rejected"]), "comment_deleted")
+            apero = db.get(Apero, envelope["beer_call_id"])
+            if apero is None:
+                return _mark_all_rejected(db, event, payload, recipients, envelope["completed"],
+                                          dict(envelope["rejected"]), "comment_deleted")
+            if (
+                comment.apero_id != envelope["beer_call_id"]
+                or comment.photo_owner_id != envelope["photo_owner_id"]
+                or apero.squad_id != event.squad_id
+            ):
+                logger.warning(
+                    "Push event %s context does not match its comment; kept pending",
+                    event_id,
+                )
+                return False
+
             if not recipients:
+                # Explicitly empty and valid: stay empty, no fallback.
                 return True
 
-            completed = list(payload.get("push_completed") or [])
-            rejected = dict(payload.get("push_rejected") or {})
+            completed = envelope["completed"]
+            rejected = dict(envelope["rejected"])
             done = {_normalized(value) for value in completed}
             done.update(_normalized(key) for key in rejected)
             remaining = [
@@ -90,35 +226,16 @@ def dispatch_discussion_pushes(event_id: object) -> bool:
             user_id = remaining[0]
             attempted.add(_normalized(user_id))
 
-            not_after = _parse_utc(payload.get("push_not_after"))
-            if not_after is None:
-                logger.warning(
-                    "Push event %s has an invalid push_not_after; kept pending",
-                    event_id,
-                )
-                return False
-            if datetime.now(timezone.utc) >= not_after:
+            if datetime.now(timezone.utc) >= envelope["not_after"]:
                 return _mark_all_rejected(db, event, payload, recipients, completed, rejected, "expired")
 
-            message = payload.get("push_message")
-            if not isinstance(message, dict):
-                logger.warning("Push event %s has no valid push_message; kept pending", event_id)
-                return False
-            title = message.get("title")
-            body = message.get("body")
-            data = message.get("data")
-            if not isinstance(title, str) or not isinstance(body, str) or not isinstance(data, dict):
-                logger.warning("Push event %s has an invalid push_message; kept pending", event_id)
-                return False
-
-            comment_id = payload.get("comment_id")
-            try:
-                comment_pk = int(comment_id)
-            except (TypeError, ValueError):
-                logger.warning("Push event %s has an invalid comment_id; kept pending", event_id)
-                return False
-            if db.get(ProofPhotoComment, comment_pk) is None:
-                return _mark_all_rejected(db, event, payload, recipients, completed, rejected, "comment_deleted")
+            user = db.get(User, user_id)
+            if user is None:
+                rejected[str(user_id)] = "recipient_missing"
+                payload["push_rejected"] = dict(rejected)
+                event.payload = dict(payload)
+                db.commit()
+                continue
 
             squad = db.query(Squad).filter(Squad.id == event.squad_id).first()
             if squad is None:
@@ -129,7 +246,7 @@ def dispatch_discussion_pushes(event_id: object) -> bool:
                 None,
             )
             if member is None:
-                rejected[str(user_id)] = "recipient_missing"
+                rejected[str(user_id)] = "not_member"
                 payload["push_rejected"] = dict(rejected)
                 event.payload = dict(payload)
                 db.commit()
@@ -145,9 +262,9 @@ def dispatch_discussion_pushes(event_id: object) -> bool:
                 outcome = send_durable_push(
                     member.push_token,
                     str(event.id),
-                    title=title,
-                    body=body,
-                    data=data,
+                    title=envelope["title"],
+                    body=envelope["body"],
+                    data=envelope["data"],
                 )
             except PushRetryableError as exc:
                 logger.warning(

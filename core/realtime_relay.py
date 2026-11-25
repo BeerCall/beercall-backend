@@ -319,37 +319,43 @@ async def realtime_relay_loop(
                             if not key.startswith("push_")
                         }
                         event_type = payload.get("type")
+                        action = payload.get("action")
+                        has_push_kind = "push_kind" in payload
                         push_kind = payload.get("push_kind")
                         all_terminal = True
 
-                        if push_kind == "photo_comment_v1":
-                            if event_type == "PHOTO_COMMENT":
-                                await manager.broadcast_to_squad(e["squad_id"], public_payload)
-                                all_terminal = await asyncio.to_thread(
-                                    dispatch_discussion_pushes, event_id
-                                )
+                        if has_push_kind:
+                            # A private kind always wins over every legacy fallback.
+                            if push_kind == "photo_comment_v1":
+                                if event_type == "PHOTO_COMMENT" and action == "CREATE":
+                                    await manager.broadcast_to_squad(e["squad_id"], public_payload)
+                                    all_terminal = await asyncio.to_thread(
+                                        dispatch_discussion_pushes, event_id
+                                    )
+                                else:
+                                    all_terminal = False
+                            elif push_kind == "apero_invitation_v1":
+                                if event_type == "APERO_INVITATION" and action == "CREATE":
+                                    # Invitations never broadcast; T05 owns the handler.
+                                    all_terminal = await asyncio.to_thread(
+                                        dispatch_discussion_pushes, event_id
+                                    )
+                                else:
+                                    all_terminal = False
                             else:
-                                # Private kind on an unexpected public type: no
-                                # broadcast and no acknowledgement.
+                                # Unknown, empty or mistyped private kind: pending,
+                                # no broadcast and no acknowledgement.
                                 all_terminal = False
-                        elif push_kind == "apero_invitation_v1" or event_type == "APERO_INVITATION":
-                            # Invitations never broadcast; T05 owns their handler.
-                            # Until then dispatch_discussion_pushes keeps them pending.
-                            all_terminal = await asyncio.to_thread(
-                                dispatch_discussion_pushes, event_id
-                            )
-                        elif event_type == "PHOTO_COMMENT" and not push_kind:
+                        elif event_type == "APERO_INVITATION":
+                            # Invitations never broadcast, with or without a kind;
+                            # no handler exists before T05, so stay pending.
+                            all_terminal = False
+                        elif event_type == "PHOTO_COMMENT":
                             # Historical PHOTO_COMMENT: WebSocket only, no push replay.
                             await manager.broadcast_to_squad(e["squad_id"], public_payload)
-                        elif (
-                            event_type == "REFRESH_SQUAD"
-                            and payload.get("action") == "CREATE"
-                        ):
+                        elif event_type == "REFRESH_SQUAD" and action == "CREATE":
                             await manager.broadcast_to_squad(e["squad_id"], public_payload)
                             all_terminal = await asyncio.to_thread(dispatch_pushes, event_id)
-                        elif push_kind is not None:
-                            # Unknown private push kind: never broadcast or acknowledge.
-                            all_terminal = False
                         else:
                             await manager.broadcast_to_squad(e["squad_id"], public_payload)
 
