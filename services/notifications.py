@@ -5,6 +5,8 @@ from typing import List, Literal, Optional
 import firebase_admin
 from firebase_admin import credentials, exceptions, messaging
 
+from services.e2e_push_transport import SINK_ENABLED, SinkTransportError, send_push as send_push_to_sink
+
 logger = logging.getLogger("beercall_notifications")
 logger.setLevel(logging.INFO)
 
@@ -73,9 +75,11 @@ def send_durable_push(
     the event_id is preserved. Raises PushRetryableError for errors that may
     resolve later. Permanent request rejections are returned as
     PushOutcome(rejected) without touching the stored token.
+
+    When the isolated E2E sink is configured at startup, the same durable
+    message is sent to that sink first; the Firebase path stays unchanged when
+    the sink is not configured.
     """
-    if not FIREBASE_ENABLED:
-        raise PushRetryableError("firebase_disabled", "Firebase is disabled; notification remains queued")
     is_new_message = title is not None or body is not None or data is not None
     effective_title = title if title is not None else "Nouveau Beer Call ! 🍻"
     effective_body = body if body is not None else "Un apéro t'attend !"
@@ -83,6 +87,24 @@ def send_durable_push(
     if data:
         payload_data.update({str(key): str(value) for key, value in data.items()})
         payload_data["event_id"] = str(event_id)
+
+    if SINK_ENABLED:
+        # Checked before the Firebase guard: an intentionally disabled Firebase
+        # must not block the explicitly configured qualification transport.
+        try:
+            sink_outcome = send_push_to_sink(
+                token, event_id, effective_title, effective_body, payload_data
+            )
+        except SinkTransportError as exc:
+            raise PushRetryableError(
+                exc.category, "E2E push capture remains pending"
+            ) from None
+        if sink_outcome.status == "accepted":
+            return PushOutcome("accepted")
+        return PushOutcome("rejected", sink_outcome.reason)
+
+    if not FIREBASE_ENABLED:
+        raise PushRetryableError("firebase_disabled", "Firebase is disabled; notification remains queued")
     webpush = None
     if is_new_message:
         webpush = messaging.WebpushConfig(
