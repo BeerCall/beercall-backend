@@ -193,6 +193,10 @@ class _PushObserver:
         self._failed = False
         path = os.path.join(directory, f"e2e-push-observer-{consumer}.jsonl")
         os.makedirs(directory, exist_ok=True)
+        existing = os.path.getsize(path) if os.path.exists(path) else 0
+        if existing > OBSERVER_MAX_BYTES:
+            raise RuntimeError("E2E push observer evidence is too large")
+        self._bytes = existing
         self._fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
 
     def _write(self, data: bytes) -> None:
