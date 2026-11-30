@@ -1,4 +1,9 @@
+import json
 import logging
+import os
+import re
+import threading
+import time
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -153,7 +158,93 @@ def _mark_all_rejected(db, event: RealtimeEvent, payload: dict, recipients: list
     return True
 
 
-def dispatch_discussion_pushes(event_id: object) -> bool:
+
+OBSERVER_DIR_ENV = "E2E_PUSH_OBSERVER_DIR"
+OBSERVER_SINK_URL = "http://notification-sink:8766/deliver"
+OBSERVER_MAX_RECORDS = 5000
+OBSERVER_MAX_BYTES = 4 * 1024 * 1024
+CONSUMER_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+
+
+def _observer_directory() -> Optional[str]:
+    directory = os.environ.get(OBSERVER_DIR_ENV, "")
+    if not directory:
+        return None
+    if (os.environ.get("APP_ENV") != "test"
+            or os.environ.get("FIREBASE_CREDENTIALS_PATH", "") != ""
+            or not os.environ.get("PUSH_SINK_SECRET")
+            or os.environ.get("E2E_PUSH_SINK_URL") != OBSERVER_SINK_URL):
+        # Never enable qualification evidence from a partial production config.
+        raise RuntimeError("E2E push observer configuration is invalid")
+    return directory
+
+
+_OBSERVER_DIRECTORY = _observer_directory()
+_OBSERVER_LOCK = threading.Lock()
+_OBSERVERS: dict[str, "_PushObserver"] = {}
+
+
+class _PushObserver:
+    def __init__(self, directory: str, consumer: str):
+        self._consumer = consumer
+        self._lock = threading.Lock()
+        self._records = 0
+        self._bytes = 0
+        self._failed = False
+        path = os.path.join(directory, f"e2e-push-observer-{consumer}.jsonl")
+        os.makedirs(directory, exist_ok=True)
+        self._fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
+
+    def _write(self, data: bytes) -> None:
+        view = memoryview(data)
+        while view:
+            written = os.write(self._fd, view)
+            view = view[written:]
+
+    def record(self, event_id: object, phase: str, outcome: Optional[str]) -> None:
+        line = json.dumps({
+            "consumer": self._consumer,
+            "event_id": str(event_id),
+            "phase": phase,
+            "outcome": outcome,
+            "ts": time.time_ns(),
+        }, separators=(",", ":"), sort_keys=True).encode("utf-8") + b"\n"
+        with self._lock:
+            if self._failed:
+                raise RuntimeError("E2E push observer is no longer writable")
+            if self._records >= OBSERVER_MAX_RECORDS or self._bytes + len(line) > OBSERVER_MAX_BYTES:
+                self._failed = True
+                marker = json.dumps({
+                    "consumer": self._consumer,
+                    "event_id": str(event_id),
+                    "phase": "saturation",
+                    "outcome": "lost",
+                    "ts": time.time_ns(),
+                }, separators=(",", ":"), sort_keys=True).encode("utf-8") + b"\n"
+                try:
+                    self._write(marker)
+                except OSError:
+                    pass
+                raise RuntimeError("E2E push observer capacity exhausted")
+            self._write(line)
+            self._records += 1
+            self._bytes += len(line)
+
+
+def _observer_for(consumer: str) -> Optional[_PushObserver]:
+    if _OBSERVER_DIRECTORY is None:
+        return None
+    if not CONSUMER_RE.fullmatch(consumer):
+        raise RuntimeError("E2E push observer consumer is invalid")
+    with _OBSERVER_LOCK:
+        observer = _OBSERVERS.get(consumer)
+        if observer is None:
+            observer = _PushObserver(_OBSERVER_DIRECTORY, consumer)
+            _OBSERVERS[consumer] = observer
+        return observer
+
+
+def dispatch_discussion_pushes(event_id: object, consumer: str = "unknown") -> bool:
     """Deliver a private discussion push event, one recipient attempt per transaction.
 
     Each attempt acquires a fresh row lock, re-reads persisted state and only
@@ -162,132 +253,170 @@ def dispatch_discussion_pushes(event_id: object) -> bool:
     the fresh read. Returns True only when every recipient is terminal. A
     transient recipient stays pending, and unsupported/invalid envelopes stay
     pending.
+
+    ``consumer`` is only used by the bounded qualification observer; it never
+    changes dispatch, acknowledgement or lock behaviour.
     """
+    observer = _observer_for(consumer)
+    if observer is not None:
+        observer.record(event_id, "enter", None)
+
+    def _exit(result: bool, outcome: str) -> bool:
+        if observer is not None:
+            observer.record(event_id, "exit", outcome)
+        return result
+
     attempted: set[str] = set()
 
-    while True:
-        with SessionLocal() as db:
-            event = (
-                db.query(RealtimeEvent)
-                .filter(RealtimeEvent.id == event_id)
-                .with_for_update(skip_locked=True)
-                .first()
-            )
-            if event is None:
-                return False
-
-            payload = dict(event.payload or {})
-            if payload.get("push_kind") != SUPPORTED_PUSH_KIND:
-                # Unknown or not-yet-supported kinds stay pending, never acknowledged.
-                return False
-
-            envelope = _valid_envelope(payload, event.id)
-            if envelope is None:
-                logger.warning("Push event %s has an invalid photo_comment_v1 envelope; kept pending", event_id)
-                return False
-
-            recipients = envelope["recipients"]
-
-            comment = db.get(ProofPhotoComment, envelope["comment_id"])
-            if comment is None:
-                return _mark_all_rejected(db, event, payload, recipients, envelope["completed"],
-                                          dict(envelope["rejected"]), "comment_deleted")
-            apero = db.get(Apero, envelope["beer_call_id"])
-            if apero is None:
-                return _mark_all_rejected(db, event, payload, recipients, envelope["completed"],
-                                          dict(envelope["rejected"]), "comment_deleted")
-            if (
-                comment.apero_id != envelope["beer_call_id"]
-                or comment.photo_owner_id != envelope["photo_owner_id"]
-                or apero.squad_id != event.squad_id
-            ):
-                logger.warning(
-                    "Push event %s context does not match its comment; kept pending",
-                    event_id,
+    try:
+        while True:
+            with SessionLocal() as db:
+                event = (
+                    db.query(RealtimeEvent)
+                    .filter(RealtimeEvent.id == event_id)
+                    .with_for_update(skip_locked=True)
+                    .first()
                 )
-                return False
+                if event is None:
+                    if observer is not None:
+                        # Non-atomic diagnostic only: the fixture keeps this event
+                        # stable for the observation window. It never drives dispatch.
+                        exists = (
+                            db.query(RealtimeEvent.id)
+                            .filter(RealtimeEvent.id == event_id)
+                            .first()
+                            is not None
+                        )
+                        phase = "skip_locked" if exists else "event_missing"
+                        outcome = "lock_unavailable" if exists else "missing"
+                        observer.record(event_id, phase, outcome)
+                        return _exit(False, outcome)
+                    return _exit(False, "missing")
 
-            if not recipients:
-                # Explicitly empty and valid: stay empty, no fallback.
-                return True
+                if observer is not None:
+                    observer.record(event_id, "locked", None)
 
-            completed = envelope["completed"]
-            rejected = dict(envelope["rejected"])
-            done = {_normalized(value) for value in completed}
-            done.update(_normalized(key) for key in rejected)
-            remaining = [
-                user_id for user_id in recipients
-                if _normalized(user_id) not in done
-                and _normalized(user_id) not in attempted
-            ]
-            if not remaining:
-                return all(_normalized(user_id) in done for user_id in recipients)
+                payload = dict(event.payload or {})
+                if payload.get("push_kind") != SUPPORTED_PUSH_KIND:
+                    # Unknown or not-yet-supported kinds stay pending, never acknowledged.
+                    return _exit(False, "unsupported_kind")
 
-            user_id = remaining[0]
-            attempted.add(_normalized(user_id))
+                envelope = _valid_envelope(payload, event.id)
+                if envelope is None:
+                    logger.warning("Push event %s has an invalid photo_comment_v1 envelope; kept pending", event_id)
+                    return _exit(False, "invalid_envelope")
 
-            if datetime.now(timezone.utc) >= envelope["not_after"]:
-                return _mark_all_rejected(db, event, payload, recipients, completed, rejected, "expired")
+                recipients = envelope["recipients"]
 
-            user = db.get(User, user_id)
-            if user is None:
-                rejected[str(user_id)] = "recipient_missing"
-                payload["push_rejected"] = dict(rejected)
+                comment = db.get(ProofPhotoComment, envelope["comment_id"])
+                if comment is None:
+                    result = _mark_all_rejected(db, event, payload, recipients, envelope["completed"],
+                                                dict(envelope["rejected"]), "comment_deleted")
+                    return _exit(result, "terminal")
+                apero = db.get(Apero, envelope["beer_call_id"])
+                if apero is None:
+                    result = _mark_all_rejected(db, event, payload, recipients, envelope["completed"],
+                                                dict(envelope["rejected"]), "comment_deleted")
+                    return _exit(result, "terminal")
+                if (
+                    comment.apero_id != envelope["beer_call_id"]
+                    or comment.photo_owner_id != envelope["photo_owner_id"]
+                    or apero.squad_id != event.squad_id
+                ):
+                    logger.warning(
+                        "Push event %s context does not match its comment; kept pending",
+                        event_id,
+                    )
+                    return _exit(False, "context_mismatch")
+
+                if not recipients:
+                    # Explicitly empty and valid: stay empty, no fallback.
+                    return _exit(True, "terminal")
+
+                completed = envelope["completed"]
+                rejected = dict(envelope["rejected"])
+                done = {_normalized(value) for value in completed}
+                done.update(_normalized(key) for key in rejected)
+                remaining = [
+                    user_id for user_id in recipients
+                    if _normalized(user_id) not in done
+                    and _normalized(user_id) not in attempted
+                ]
+                if not remaining:
+                    settled = all(_normalized(user_id) in done for user_id in recipients)
+                    return _exit(settled, "terminal" if settled else "pending")
+
+                user_id = remaining[0]
+                attempted.add(_normalized(user_id))
+
+                if datetime.now(timezone.utc) >= envelope["not_after"]:
+                    result = _mark_all_rejected(db, event, payload, recipients, completed, rejected, "expired")
+                    return _exit(result, "terminal")
+
+                user = db.get(User, user_id)
+                if user is None:
+                    rejected[str(user_id)] = "recipient_missing"
+                    payload["push_rejected"] = dict(rejected)
+                    event.payload = dict(payload)
+                    db.commit()
+                    continue
+
+                squad = db.query(Squad).filter(Squad.id == event.squad_id).first()
+                if squad is None:
+                    result = _mark_all_rejected(db, event, payload, recipients, completed, rejected, "recipient_missing")
+                    return _exit(result, "terminal")
+                member = next(
+                    (candidate for candidate in squad.members
+                     if _normalized(candidate.id) == _normalized(user_id)),
+                    None,
+                )
+                if member is None:
+                    rejected[str(user_id)] = "not_member"
+                    payload["push_rejected"] = dict(rejected)
+                    event.payload = dict(payload)
+                    db.commit()
+                    continue
+                if not member.push_token:
+                    rejected[str(user_id)] = "no_token"
+                    payload["push_rejected"] = dict(rejected)
+                    event.payload = dict(payload)
+                    db.commit()
+                    continue
+
+                try:
+                    outcome = send_durable_push(
+                        member.push_token,
+                        str(event.id),
+                        title=envelope["title"],
+                        body=envelope["body"],
+                        data=envelope["data"],
+                    )
+                except PushRetryableError as exc:
+                    logger.warning(
+                        "Push pending for event %s recipient %s (%s); continuing",
+                        event_id,
+                        user_id,
+                        exc.category,
+                    )
+                    continue
+                except Exception as exc:
+                    logger.error(
+                        "Unexpected push failure for event %s recipient %s (%s); kept pending",
+                        event_id,
+                        user_id,
+                        type(exc).__name__,
+                    )
+                    continue
+
+                if outcome.status == "accepted":
+                    completed.append(user_id)
+                    payload["push_completed"] = list(completed)
+                else:
+                    rejected[str(user_id)] = outcome.reason or "rejected"
+                    payload["push_rejected"] = dict(rejected)
                 event.payload = dict(payload)
                 db.commit()
-                continue
-
-            squad = db.query(Squad).filter(Squad.id == event.squad_id).first()
-            if squad is None:
-                return _mark_all_rejected(db, event, payload, recipients, completed, rejected, "recipient_missing")
-            member = next(
-                (candidate for candidate in squad.members
-                 if _normalized(candidate.id) == _normalized(user_id)),
-                None,
-            )
-            if member is None:
-                rejected[str(user_id)] = "not_member"
-                payload["push_rejected"] = dict(rejected)
-                event.payload = dict(payload)
-                db.commit()
-                continue
-            if not member.push_token:
-                rejected[str(user_id)] = "no_token"
-                payload["push_rejected"] = dict(rejected)
-                event.payload = dict(payload)
-                db.commit()
-                continue
-
-            try:
-                outcome = send_durable_push(
-                    member.push_token,
-                    str(event.id),
-                    title=envelope["title"],
-                    body=envelope["body"],
-                    data=envelope["data"],
-                )
-            except PushRetryableError as exc:
-                logger.warning(
-                    "Push pending for event %s recipient %s (%s); continuing",
-                    event_id,
-                    user_id,
-                    exc.category,
-                )
-                continue
-            except Exception as exc:
-                logger.error(
-                    "Unexpected push failure for event %s recipient %s (%s); kept pending",
-                    event_id,
-                    user_id,
-                    type(exc).__name__,
-                )
-                continue
-
-            if outcome.status == "accepted":
-                completed.append(user_id)
-                payload["push_completed"] = list(completed)
-            else:
-                rejected[str(user_id)] = outcome.reason or "rejected"
-                payload["push_rejected"] = dict(rejected)
-            event.payload = dict(payload)
-            db.commit()
+    except BaseException:
+        if observer is not None:
+            observer.record(event_id, "exit", "error")
+        raise

@@ -330,7 +330,7 @@ async def realtime_relay_loop(
                                 if event_type == "PHOTO_COMMENT" and action == "CREATE":
                                     await manager.broadcast_to_squad(e["squad_id"], public_payload)
                                     all_terminal = await asyncio.to_thread(
-                                        dispatch_discussion_pushes, event_id
+                                        dispatch_discussion_pushes, event_id, consumer="api"
                                     )
                                 else:
                                     all_terminal = False
@@ -338,7 +338,7 @@ async def realtime_relay_loop(
                                 if event_type == "APERO_INVITATION" and action == "CREATE":
                                     # Invitations never broadcast; T05 owns the handler.
                                     all_terminal = await asyncio.to_thread(
-                                        dispatch_discussion_pushes, event_id
+                                        dispatch_discussion_pushes, event_id, consumer="api"
                                     )
                                 else:
                                     all_terminal = False
