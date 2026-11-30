@@ -203,6 +203,9 @@ class _PushObserver:
         view = memoryview(data)
         while view:
             written = os.write(self._fd, view)
+            if written <= 0:
+                # No progress: qualification evidence is invalid, stop hard.
+                os._exit(3)
             view = view[written:]
 
     def record(self, event_id: object, phase: str, outcome: Optional[str]) -> None:
@@ -215,7 +218,7 @@ class _PushObserver:
         }, separators=(",", ":"), sort_keys=True).encode("utf-8") + b"\n"
         with self._lock:
             if self._failed:
-                raise RuntimeError("E2E push observer is no longer writable")
+                os._exit(3)
             if self._records >= OBSERVER_MAX_RECORDS or self._bytes + len(line) > OBSERVER_MAX_BYTES:
                 self._failed = True
                 marker = json.dumps({
@@ -229,8 +232,14 @@ class _PushObserver:
                     self._write(marker)
                 except OSError:
                     pass
-                raise RuntimeError("E2E push observer capacity exhausted")
-            self._write(line)
+                # Even if the marker could not be written, the process must die:
+                # health/exit is the observable invalidation of the proof.
+                os._exit(3)
+            try:
+                self._write(line)
+            except OSError:
+                self._failed = True
+                os._exit(3)
             self._records += 1
             self._bytes += len(line)
 
@@ -243,7 +252,11 @@ def _observer_for(consumer: str) -> Optional[_PushObserver]:
     with _OBSERVER_LOCK:
         observer = _OBSERVERS.get(consumer)
         if observer is None:
-            observer = _PushObserver(_OBSERVER_DIRECTORY, consumer)
+            try:
+                observer = _PushObserver(_OBSERVER_DIRECTORY, consumer)
+            except Exception:
+                # Unwritable/oversized evidence cannot be a silent success.
+                os._exit(3)
             _OBSERVERS[consumer] = observer
         return observer
 
