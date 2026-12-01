@@ -432,10 +432,10 @@ async def realtime_relay_loop(
                         # selection and starve later events.
                         for missing_id in eligible:
                             if missing_id not in found_ids:
-                                reconcile_next_at[missing_id] = probe_now + RECONCILE_INTERVAL_SECONDS
+                                reconcile_next_at[missing_id] = get_clock() + RECONCILE_INTERVAL_SECONDS
                         for reconcile_event in reconcile_events:
                             reconcile_id = reconcile_event["id"]
-                            reconcile_next_at[reconcile_id] = probe_now + RECONCILE_INTERVAL_SECONDS
+                            reconcile_next_at[reconcile_id] = get_clock() + RECONCILE_INTERVAL_SECONDS
                             reconcile_payload = reconcile_event["payload"] or {}
                             try:
                                 settled = await asyncio.to_thread(
