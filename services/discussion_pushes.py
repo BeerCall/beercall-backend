@@ -358,7 +358,8 @@ def _observer_for(consumer: str) -> Optional[_PushObserver]:
         return observer
 
 
-def dispatch_discussion_pushes(event_id: object, consumer: str = "unknown") -> bool:
+def dispatch_discussion_pushes(event_id: object, consumer: str = "unknown",
+                               terminal_only: bool = False) -> bool:
     """Deliver a private discussion push event, one recipient attempt per transaction.
 
     Each attempt acquires a fresh row lock, re-reads persisted state and only
@@ -372,6 +373,12 @@ def dispatch_discussion_pushes(event_id: object, consumer: str = "unknown") -> b
     changes dispatch, acknowledgement or lock behaviour. Raises
     :class:`PushDispatchBusy` when another consumer holds the row: callers keep
     the event pending without counting a failure or acknowledging it.
+
+    ``terminal_only`` is the bounded reconciliation mode: it takes the same row
+    lock, re-reads the persisted payload, runs the same envelope/kind/context
+    validation, and returns True only when every recipient is already settled.
+    It never sends a push, never mutates the payload and never records a
+    rejection; unknown, invalid, mismatching or pending events return False.
     """
     observer = _observer_for(consumer)
     if observer is not None:
@@ -429,11 +436,15 @@ def dispatch_discussion_pushes(event_id: object, consumer: str = "unknown") -> b
                 if kind == "photo_comment_v1":
                     comment = db.get(ProofPhotoComment, envelope["comment_id"])
                     if comment is None:
+                        if terminal_only:
+                            return _exit(False, "pending")
                         result = _mark_all_rejected(db, event, payload, recipients, envelope["completed"],
                                                     dict(envelope["rejected"]), "comment_deleted")
                         return _exit(result, "terminal")
                     apero = db.get(Apero, envelope["beer_call_id"])
                     if apero is None:
+                        if terminal_only:
+                            return _exit(False, "pending")
                         result = _mark_all_rejected(db, event, payload, recipients, envelope["completed"],
                                                     dict(envelope["rejected"]), "comment_deleted")
                         return _exit(result, "terminal")
@@ -466,6 +477,8 @@ def dispatch_discussion_pushes(event_id: object, consumer: str = "unknown") -> b
                         )
                         return _exit(False, "invitation_mismatch")
                     if apero.status in {AperoStatus.ENDED, AperoStatus.CANCELLED}:
+                        if terminal_only:
+                            return _exit(False, "pending")
                         result = _mark_all_rejected(db, event, payload, recipients,
                                                     envelope["completed"], dict(envelope["rejected"]),
                                                     "apero_closed")
@@ -476,10 +489,20 @@ def dispatch_discussion_pushes(event_id: object, consumer: str = "unknown") -> b
                         AperoParticipant.status == ParticipationStatus.JOINED,
                     ).first()
                     if already_joined is not None:
+                        if terminal_only:
+                            return _exit(False, "pending")
                         result = _mark_all_rejected(db, event, payload, recipients,
                                                     envelope["completed"], dict(envelope["rejected"]),
                                                     "already_joined")
                         return _exit(result, "terminal")
+
+                if terminal_only:
+                    # Reconciliation: never send, never mutate. Only report an
+                    # event whose recipients were already settled elsewhere.
+                    done = {_normalized(value) for value in envelope["completed"]}
+                    done.update(_normalized(key) for key in envelope["rejected"])
+                    settled = all(_normalized(user_id) in done for user_id in recipients)
+                    return _exit(settled, "terminal" if settled else "pending")
 
                 if not recipients:
                     # Explicitly empty and valid: stay empty, no fallback.

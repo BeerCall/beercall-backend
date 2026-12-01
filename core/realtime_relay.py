@@ -17,6 +17,8 @@ logger = logging.getLogger(__name__)
 MAX_QUARANTINE_REGISTRY = 4096
 QUARANTINE_FAILURE_THRESHOLD = 5
 QUARANTINE_DURATION_SECONDS = 300.0
+RECONCILE_BATCH_SIZE = 10
+RECONCILE_INTERVAL_SECONDS = 5.0
 
 
 class QuarantineRegistry:
@@ -206,6 +208,29 @@ def fetch_events_to_dispatch(excluded_ids: Optional[List[object]] = None) -> lis
         db.close()
 
 
+def fetch_events_by_ids(event_ids: list) -> list[dict]:
+    """Fetch a bounded batch of still-undispatched events by id."""
+    if not event_ids:
+        return []
+    db = SessionLocal()
+    try:
+        events = (
+            db.query(RealtimeEvent)
+            .filter(RealtimeEvent.id.in_(event_ids), RealtimeEvent.dispatched_at.is_(None))
+            .order_by(RealtimeEvent.created_at.asc())
+            .all()
+        )
+        return [
+            {"id": e.id, "squad_id": e.squad_id, "payload": e.payload}
+            for e in events
+        ]
+    except Exception as e:
+        logger.error(f"Error fetching events by id: {e}")
+        return []
+    finally:
+        db.close()
+
+
 def mark_events_dispatched(event_ids: list) -> bool:
     """Mark events as dispatched. Returns True if commit succeeded, False on error."""
     if not event_ids:
@@ -296,6 +321,7 @@ async def realtime_relay_loop(
         quarantine = QuarantineRegistry()
 
     last_purge_time = get_clock()
+    reconcile_next_at: Dict[object, float] = {}
 
     try:
         while not stop_event.is_set():
@@ -382,6 +408,56 @@ async def realtime_relay_loop(
                     except Exception:
                         logger.exception("Delivery failed for event %s; retained for retry", event_id)
                         quarantine.record_failure(event_id, get_clock())
+
+                # 1b. Bounded reconciliation of quarantined private events.
+                # Another consumer may settle the last recipient without ever
+                # acknowledging; the send path still excludes the event while it
+                # is quarantined. This probe re-validates under the same lock and
+                # acknowledges only an already-terminal event: it never sends a
+                # push, never mutates the payload and never lowers the send
+                # backoff. Probe budget is bounded and spaced per event.
+                if quarantined_ids and not stop_event.is_set():
+                    eligible = [
+                        event_id
+                        for event_id in quarantined_ids
+                        if reconcile_next_at.get(event_id, 0.0) <= now
+                    ][:RECONCILE_BATCH_SIZE]
+                    if eligible:
+                        reconcile_events = await asyncio.to_thread(fetch_events_by_ids, eligible)
+                        for reconcile_event in reconcile_events:
+                            reconcile_id = reconcile_event["id"]
+                            reconcile_next_at[reconcile_id] = now + RECONCILE_INTERVAL_SECONDS
+                            try:
+                                settled = await asyncio.to_thread(
+                                    dispatch_discussion_pushes,
+                                    reconcile_id,
+                                    "api-reconcile",
+                                    True,
+                                )
+                            except PushDispatchBusy:
+                                # Contention stays neutral: no ack, no failure.
+                                continue
+                            except Exception:
+                                logger.exception(
+                                    "Reconciliation failed for event %s; kept quarantined",
+                                    reconcile_id,
+                                )
+                                continue
+                            if not settled:
+                                continue
+                            marked = await asyncio.to_thread(
+                                mark_events_dispatched, [reconcile_id]
+                            )
+                            if marked:
+                                quarantine.record_success(reconcile_id)
+                                reconcile_next_at.pop(reconcile_id, None)
+                    # Keep the probe map bounded by the quarantine registry.
+                    active_ids = set(quarantined_ids)
+                    reconcile_next_at = {
+                        key: value
+                        for key, value in reconcile_next_at.items()
+                        if key in active_ids
+                    }
 
                 # 2. Monotonic purge every 60 seconds
                 now_mono = get_clock()
