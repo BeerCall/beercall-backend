@@ -18,6 +18,8 @@ import models.websocket_ticket # noqa
 import models.beer_call_job # noqa
 import models.realtime_event # noqa
 import models.avatar_render_job # noqa
+import models.photo_comment # noqa
+import models.apero_invitation # noqa
 config = context.config
 
 # ==========================================
