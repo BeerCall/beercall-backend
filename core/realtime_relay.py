@@ -9,7 +9,7 @@ from core.websocket import manager
 from db.database import DATABASE_URL, SessionLocal
 from models.realtime_event import RealtimeEvent
 from models.squad import Squad
-from services.discussion_pushes import dispatch_discussion_pushes
+from services.discussion_pushes import PushDispatchBusy, dispatch_discussion_pushes
 from services.notifications import PushRetryableError, send_durable_push
 
 logger = logging.getLogger(__name__)
@@ -329,17 +329,25 @@ async def realtime_relay_loop(
                             if push_kind == "photo_comment_v1":
                                 if event_type == "PHOTO_COMMENT" and action == "CREATE":
                                     await manager.broadcast_to_squad(e["squad_id"], public_payload)
-                                    all_terminal = await asyncio.to_thread(
-                                        dispatch_discussion_pushes, event_id, consumer="api"
-                                    )
+                                    try:
+                                        all_terminal = await asyncio.to_thread(
+                                            dispatch_discussion_pushes, event_id, consumer="api"
+                                        )
+                                    except PushDispatchBusy:
+                                        # Contention is neutral: keep pending, no penalty.
+                                        continue
                                 else:
                                     all_terminal = False
                             elif push_kind == "apero_invitation_v1":
                                 if event_type == "APERO_INVITATION" and action == "CREATE":
                                     # Invitations never broadcast; T05 owns the handler.
-                                    all_terminal = await asyncio.to_thread(
-                                        dispatch_discussion_pushes, event_id, consumer="api"
-                                    )
+                                    try:
+                                        all_terminal = await asyncio.to_thread(
+                                            dispatch_discussion_pushes, event_id, consumer="api"
+                                        )
+                                    except PushDispatchBusy:
+                                        # Contention is neutral: keep pending, no penalty.
+                                        continue
                                 else:
                                     all_terminal = False
                             else:

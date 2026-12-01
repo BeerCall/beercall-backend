@@ -20,6 +20,10 @@ logger = logging.getLogger(__name__)
 SUPPORTED_PUSH_KIND = "photo_comment_v1"
 
 
+class PushDispatchBusy(RuntimeError):
+    """A concurrent consumer holds the event row; retry later without penalty."""
+
+
 def _parse_utc(value: object) -> Optional[datetime]:
     if not isinstance(value, str) or not value.strip():
         return None
@@ -272,7 +276,9 @@ def dispatch_discussion_pushes(event_id: object, consumer: str = "unknown") -> b
     pending.
 
     ``consumer`` is only used by the bounded qualification observer; it never
-    changes dispatch, acknowledgement or lock behaviour.
+    changes dispatch, acknowledgement or lock behaviour. Raises
+    :class:`PushDispatchBusy` when another consumer holds the row: callers keep
+    the event pending without counting a failure or acknowledging it.
     """
     observer = _observer_for(consumer)
     if observer is not None:
@@ -295,19 +301,20 @@ def dispatch_discussion_pushes(event_id: object, consumer: str = "unknown") -> b
                     .first()
                 )
                 if event is None:
+                    # Contention is not a dispatch failure: a concurrent consumer
+                    # holds the row. Only a truly absent event is a terminal miss.
+                    exists = (
+                        db.query(RealtimeEvent.id)
+                        .filter(RealtimeEvent.id == event_id)
+                        .first()
+                        is not None
+                    )
                     if observer is not None:
-                        # Non-atomic diagnostic only: the fixture keeps this event
-                        # stable for the observation window. It never drives dispatch.
-                        exists = (
-                            db.query(RealtimeEvent.id)
-                            .filter(RealtimeEvent.id == event_id)
-                            .first()
-                            is not None
-                        )
                         phase = "skip_locked" if exists else "event_missing"
                         outcome = "lock_unavailable" if exists else "missing"
                         observer.record(event_id, phase, outcome)
-                        return _exit(False, outcome)
+                    if exists:
+                        raise PushDispatchBusy(str(event_id))
                     return _exit(False, "missing")
 
                 if observer is not None:
