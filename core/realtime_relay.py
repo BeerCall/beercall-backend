@@ -417,16 +417,26 @@ async def realtime_relay_loop(
                 # push, never mutates the payload and never lowers the send
                 # backoff. Probe budget is bounded and spaced per event.
                 if quarantined_ids and not stop_event.is_set():
+                    # Fresh monotonic clock: the normal batch above may be long.
+                    probe_now = get_clock()
                     eligible = [
                         event_id
                         for event_id in quarantined_ids
-                        if reconcile_next_at.get(event_id, 0.0) <= now
+                        if reconcile_next_at.get(event_id, 0.0) <= probe_now
                     ][:RECONCILE_BATCH_SIZE]
                     if eligible:
                         reconcile_events = await asyncio.to_thread(fetch_events_by_ids, eligible)
+                        found_ids = {reconcile_event["id"] for reconcile_event in reconcile_events}
+                        # Space selected ids whose row is gone or already
+                        # acknowledged so a stale head cannot monopolise every
+                        # selection and starve later events.
+                        for missing_id in eligible:
+                            if missing_id not in found_ids:
+                                reconcile_next_at[missing_id] = probe_now + RECONCILE_INTERVAL_SECONDS
                         for reconcile_event in reconcile_events:
                             reconcile_id = reconcile_event["id"]
-                            reconcile_next_at[reconcile_id] = now + RECONCILE_INTERVAL_SECONDS
+                            reconcile_next_at[reconcile_id] = probe_now + RECONCILE_INTERVAL_SECONDS
+                            reconcile_payload = reconcile_event["payload"] or {}
                             try:
                                 settled = await asyncio.to_thread(
                                     dispatch_discussion_pushes,
@@ -444,6 +454,34 @@ async def realtime_relay_loop(
                                 )
                                 continue
                             if not settled:
+                                continue
+                            reconcile_kind = reconcile_payload.get("push_kind")
+                            if reconcile_kind == "photo_comment_v1":
+                                # Same public broadcast as the normal path, before
+                                # acknowledgement; a broadcast failure never acks.
+                                if (
+                                    reconcile_payload.get("type") != "PHOTO_COMMENT"
+                                    or reconcile_payload.get("action") != "CREATE"
+                                ):
+                                    continue
+                                public_payload = {
+                                    key: value
+                                    for key, value in reconcile_payload.items()
+                                    if not key.startswith("push_")
+                                }
+                                try:
+                                    await manager.broadcast_to_squad(
+                                        reconcile_event["squad_id"], public_payload
+                                    )
+                                except Exception:
+                                    logger.warning(
+                                        "Reconciliation broadcast failed for event %s; kept quarantined",
+                                        reconcile_id,
+                                    )
+                                    continue
+                            elif reconcile_kind != "apero_invitation_v1":
+                                # Invitations never broadcast; any other kind is
+                                # never acknowledged by this probe.
                                 continue
                             marked = await asyncio.to_thread(
                                 mark_events_dispatched, [reconcile_id]
