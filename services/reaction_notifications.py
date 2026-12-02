@@ -2,18 +2,18 @@
 
 Contrat conservateur : au plus une alerte par couple (réacteur, contenu), tous
 choix d'icône confondus, portée par une clé serveur persistée. La réaction chat
-est relue sur l'émulateur RTDB local (lecture seule, timeout explicite, aucun
+est relue sur l'émulateur RTDB local (lecture seule, deadline totale, aucun
 retry) ; le client ne fournit ni destinataire, ni auteur, ni texte.
 """
 from __future__ import annotations
 
-import http.client
+import asyncio
 import json
 import re
-import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
+import httpx
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -28,7 +28,7 @@ PUSH_KIND = "reaction_notify_v1"
 TARGET_CHAT = "chat_message"
 TARGET_EXCUSE = "excuse"
 PUSH_NOT_AFTER_DELAY = timedelta(minutes=10)
-EMULATOR_BASE_URL = "http://firebase:9000"
+RTDB_LOCAL_URL = "http://firebase:9000"
 READ_DEADLINE_SECONDS = 3.0
 MAX_READ_BYTES = 262_144
 _SEGMENT = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -70,76 +70,62 @@ def _message_path(squad_id: int, beer_call_id: int | None, message_id: str) -> s
     return f"squads/{squad_id}/beer-calls/bc_{beer_call_id}/messages/{message_id}"
 
 
-def _read_local_rtdb(path: str) -> object:
-    """Lecture REST locale bornée par une deadline monotone unique.
+async def _read_local_rtdb(path: str) -> object:
+    """Lecture REST locale bornée par une deadline totale de 3 s.
 
     - Garde `_require_local_config()` (mode local strict, credentials prod refusés).
-    - URL fixe vers l'émulateur interne, chemin construit uniquement à partir
-      d'identifiants validés ; `access_token=owner` est la voie Admin de
-      l'émulateur local (jamais utilisé en production).
-    - Deadline totale `READ_DEADLINE_SECONDS` couvrant connexion, en-têtes et
-      corps : le timeout socket est recalé sur le restant avant chaque I/O et
-      la lecture est faite par blocs avec contrôle du restant. Aucun retry,
-      aucun redirect, aucun proxy d'environnement.
-    - Limite honnête : la résolution DNS de l'hôte Docker `firebase` n'est pas
-      couverte par la deadline (résolveur embarqué, réponse immédiate en
-      pratique) ; tout le reste l'est.
+    - URL fixe vers l'émulateur interne ; chemin construit uniquement à partir
+      d'identifiants validés ; `access_token=owner` est la voie Admin locale.
+    - `asyncio.timeout` couvre l'échange entier (connexion, en-têtes, stream,
+      plafond d'octets, fermeture) et annule la requête HTTP en cours ; aucun
+      retry, aucun redirect, aucun proxy d'environnement, aucun thread créé.
+    - Limite honnête : la résolution DNS de l'hôte Docker peut dépasser la
+      deadline côté résolveur ; l'appelant est annulé à 3 s.
     """
     try:
         firebase_identity._require_local_config()
     except Exception as exc:
         raise ReactionNotificationUnavailable("Mode RTDB local indisponible") from exc
-    target = (
-        f"/{path}.json"
+    url = (
+        f"{RTDB_LOCAL_URL}/{path}.json"
         f"?ns={firebase_identity.LOCAL_PROJECT_ID}&access_token=owner"
     )
-    deadline = time.monotonic() + READ_DEADLINE_SECONDS
-    conn = http.client.HTTPConnection("firebase", 9000, timeout=READ_DEADLINE_SECONDS)
+    timeout = httpx.Timeout(READ_DEADLINE_SECONDS)
+    limits = httpx.Limits(max_connections=1, max_keepalive_connections=0)
+    body = bytearray()
     try:
-        conn.connect()
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("deadline connexion dépassée")
-        assert conn.sock is not None
-        conn.sock.settimeout(remaining)
-        conn.request("GET", target, headers={"Accept": "application/json", "Connection": "close"})
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("deadline en-têtes dépassée")
-        conn.sock.settimeout(remaining)
-        response = conn.getresponse()
-        if response.status != 200:
-            raise ReactionNotificationUnavailable(
-                f"Réponse RTDB locale inattendue ({response.status})"
-            )
-        body = bytearray()
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("deadline corps dépassée")
-            conn.sock.settimeout(remaining)
-            chunk = response.read(min(8192, MAX_READ_BYTES + 1 - len(body)))
-            if not chunk:
-                break
-            body.extend(chunk)
-            if len(body) > MAX_READ_BYTES:
-                raise ReactionNotificationUnavailable("Réponse RTDB trop volumineuse")
+        async with asyncio.timeout(READ_DEADLINE_SECONDS):
+            async with httpx.AsyncClient(
+                timeout=timeout,
+                follow_redirects=False,
+                trust_env=False,
+                limits=limits,
+            ) as client:
+                async with client.stream("GET", url) as response:
+                    if response.status_code != 200:
+                        raise ReactionNotificationUnavailable(
+                            f"Réponse RTDB locale inattendue ({response.status_code})"
+                        )
+                    async for chunk in response.aiter_bytes():
+                        body.extend(chunk)
+                        if len(body) > MAX_READ_BYTES:
+                            raise ReactionNotificationUnavailable(
+                                "Réponse RTDB trop volumineuse"
+                            )
     except ReactionNotificationUnavailable:
         raise
-    except Exception as exc:
+    except (TimeoutError, httpx.HTTPError) as exc:
         raise ReactionNotificationUnavailable("Lecture RTDB indisponible") from exc
-    finally:
-        conn.close()
     try:
-        return json.loads(body.decode("utf-8") or "null")
+        return json.loads(bytes(body).decode("utf-8") or "null")
     except Exception as exc:
         raise ReactionNotificationUnavailable("Réponse RTDB illisible") from exc
 
 
-def read_chat_reaction(squad_id: int, beer_call_id: int | None, message_id: str,
-                       actor_id: int) -> tuple[int, str | None] | None:
+async def read_chat_reaction(squad_id: int, beer_call_id: int | None, message_id: str,
+                             actor_id: int) -> tuple[int, str | None] | None:
     """Lit le message et la réaction personnelle (lecture locale bornée)."""
-    snapshot = _read_local_rtdb(_message_path(squad_id, beer_call_id, message_id))
+    snapshot = await _read_local_rtdb(_message_path(squad_id, beer_call_id, message_id))
     if not isinstance(snapshot, dict):
         return None
     raw_author = snapshot.get("userId")
@@ -223,9 +209,9 @@ def _enqueue(db: Session, *, squad_id: int, beer_call_id: int | None, actor: Use
     ))
 
 
-def notify_chat_reaction(db: Session, actor: User, squad_id: int,
-                         beer_call_id: int | None, message_id: str,
-                         reaction: str) -> bool:
+async def notify_chat_reaction(db: Session, actor: User, squad_id: int,
+                               beer_call_id: int | None, message_id: str,
+                               reaction: str) -> bool:
     """Enregistre au plus une alerte pour ce couple (réacteur, contenu chat).
 
     Lève ReactionNotificationUnavailable si la lecture locale échoue ; le
@@ -247,7 +233,7 @@ def notify_chat_reaction(db: Session, actor: User, squad_id: int,
     if _ledger_exists(db, actor.id, TARGET_CHAT, target_ref):
         return False
 
-    state = read_chat_reaction(squad_id, beer_call_id, message_id, actor.id)
+    state = await read_chat_reaction(squad_id, beer_call_id, message_id, actor.id)
     if state is None:
         return False
     author_id, current = state

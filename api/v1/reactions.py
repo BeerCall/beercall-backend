@@ -23,10 +23,10 @@ def _parse_beer_call_id(value: str) -> int:
     return int(match.group(1))
 
 
-def _notify(db: Session, current_user: User, squad_id: int,
+async def _notify(db: Session, current_user: User, squad_id: int,
             beer_call_id: int | None, message_id: str, reaction_id: str) -> dict:
     try:
-        queued = notify_chat_reaction(
+        queued = await notify_chat_reaction(
             db, current_user, squad_id, beer_call_id, message_id, reaction_id,
         )
     except PermissionError as exc:
@@ -45,7 +45,7 @@ def _notify(db: Session, current_user: User, squad_id: int,
     "/{squad_id}/beer-calls/{beer_call_id}/messages/{message_id}/reaction-notify",
     status_code=202,
 )
-def notify_message_reaction(
+async def notify_message_reaction(
         squad_id: int,
         beer_call_id: str,
         message_id: str,
@@ -53,7 +53,7 @@ def notify_message_reaction(
         db: Session = Depends(get_db),
         current_user: User = Depends(get_current_user),
 ):
-    return _notify(db, current_user, squad_id, _parse_beer_call_id(beer_call_id),
+    return await _notify(db, current_user, squad_id, _parse_beer_call_id(beer_call_id),
                    message_id, payload.reaction_id)
 
 
@@ -61,11 +61,11 @@ def notify_message_reaction(
     "/{squad_id}/messages/{message_id}/reaction-notify",
     status_code=202,
 )
-def notify_squad_message_reaction(
+async def notify_squad_message_reaction(
         squad_id: int,
         message_id: str,
         payload: ReactionNotifyRequest,
         db: Session = Depends(get_db),
         current_user: User = Depends(get_current_user),
 ):
-    return _notify(db, current_user, squad_id, None, message_id, payload.reaction_id)
+    return await _notify(db, current_user, squad_id, None, message_id, payload.reaction_id)
