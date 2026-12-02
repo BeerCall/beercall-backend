@@ -152,7 +152,7 @@ def issue_local_firebase_token(db: Session, user: User, sql_expires_ms: int) -> 
         firebase_db.reference(f"acl/users/{int(user.id)}", app=app).set(snapshot)
     except Exception as exc:
         db.rollback()
-        if isinstance(exc, FirebaseIdentityUnavailable):
+        if isinstance(exc, (FirebaseIdentityUnavailable, LookupError)):
             raise
         raise FirebaseIdentityUnavailable("ACL Firebase locale indisponible.") from exc
     else:
