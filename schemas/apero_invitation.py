@@ -24,6 +24,7 @@ class InvitationCandidates(BaseModel):
     window_ends_at: datetime
     apero_expires_at: datetime
     items: list[InvitationCandidate]
+    next_offset: Optional[int] = None
 
 
 class InvitationResult(BaseModel):

@@ -21,9 +21,8 @@ from models.user import User
 
 WINDOW_DURATION = timedelta(hours=2)
 ACTIVE_DURATION = timedelta(hours=4)
-SEARCH_MIN = 3
 SEARCH_MAX = 32
-SEARCH_LIMIT = 20
+PAGE_SIZE = 20
 PUSH_TITLE = "🍻 Invitation à un apéro"
 
 
@@ -131,21 +130,29 @@ def _item_reason(user: User, current_user: User, joined_ids: set[int],
 
 
 def search_candidates(db: Session, squad_id: int, beer_call_id: int,
-                      current_user: User, raw_query: str) -> dict:
+                      current_user: User, raw_query: str = "",
+                      offset: int = 0) -> dict:
     _, apero = _sender_context(db, squad_id, beer_call_id, current_user)
     now = utc_now()
     window = invitation_window(apero, now)
     query = (raw_query or "").strip()
-    if len(query) < SEARCH_MIN or len(query) > SEARCH_MAX:
-        raise ValueError("La recherche doit contenir entre 3 et 32 caractères")
-    escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    if len(query) > SEARCH_MAX:
+        raise ValueError("La recherche ne peut pas dépasser 32 caractères")
+    if offset < 0:
+        raise ValueError("Offset invalide")
+    base = db.query(User)
+    if query:
+        escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        base = base.filter(User.username.ilike(f"{escaped}%", escape="\\"))
     users = (
-        db.query(User)
-        .filter(User.username.ilike(f"{escaped}%", escape="\\"))
+        base
         .order_by(User.username.asc(), User.id.asc())
-        .limit(SEARCH_LIMIT)
+        .offset(offset)
+        .limit(PAGE_SIZE + 1)
         .all()
     )
+    next_offset = offset + PAGE_SIZE if len(users) > PAGE_SIZE else None
+    users = users[:PAGE_SIZE]
     ids = [user.id for user in users]
     joined_ids: set[int] = set()
     invited_ids: set[int] = set()
@@ -183,6 +190,7 @@ def search_candidates(db: Session, squad_id: int, beer_call_id: int,
         "window_ends_at": window.ends_at,
         "apero_expires_at": window.expires_at,
         "items": items,
+        "next_offset": next_offset,
     }
 
 

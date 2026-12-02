@@ -37,13 +37,14 @@ def _parse_beer_call_id(value: str) -> int:
 def get_invitation_candidates(
         squad_id: int,
         beer_call_id: str,
-        q: str = Query(...),
+        q: str = Query(""),
+        offset: int = Query(0, ge=0),
         db: Session = Depends(get_db),
         current_user: User = Depends(get_current_user),
 ):
     apero_id = _parse_beer_call_id(beer_call_id)
     try:
-        return search_candidates(db, squad_id, apero_id, current_user, q)
+        return search_candidates(db, squad_id, apero_id, current_user, q, offset)
     except InvitationConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     except PermissionError as exc:
