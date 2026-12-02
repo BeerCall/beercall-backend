@@ -47,6 +47,15 @@ class AperoLifecycleResponse(BaseModel):
     participants_count: int = 0
 
 
+class ExcuseReactionState(BaseModel):
+    counts: Dict[str, int] = Field(default_factory=dict)
+    mine: Optional[str] = None
+
+
+class ExcuseReactionUpdate(BaseModel):
+    reaction: str = Field(min_length=1, max_length=16)
+
+
 class WorldParticipant(BaseModel):
     user_id: str
     username: str
@@ -56,6 +65,7 @@ class WorldParticipant(BaseModel):
     joined_at: Optional[datetime] = None
     excuse: Optional[str] = None
     declined_at: Optional[datetime] = None
+    reactions: ExcuseReactionState = Field(default_factory=ExcuseReactionState)
 
 
 class WorldDetails(BaseModel):

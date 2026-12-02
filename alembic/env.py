@@ -13,6 +13,7 @@ from db.database import Base
 import models.user          # noqa
 import models.squad         # noqa
 import models.apero         # noqa
+import models.apero_excuse_reaction  # noqa
 import models.gamification  # noqa
 import models.websocket_ticket # noqa
 import models.beer_call_job # noqa

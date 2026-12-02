@@ -16,7 +16,7 @@ from models.apero import Apero, AperoStatus
 from models.apero import AperoParticipant, ParticipationStatus
 from models.squad import Squad
 from models.user import User
-from schemas.apero import AperoDecline, WorldsResponse, ScheduledAperoCreate
+from schemas.apero import AperoDecline, WorldsResponse, ScheduledAperoCreate, ExcuseReactionState, ExcuseReactionUpdate
 from schemas.squad import SquadCreate, SquadDetailsResponse
 from services.apero_lifecycle import APERO_DURATION, MAX_START_DISTANCE_METERS, get_apero_for_squad, get_squad_member, validate_distance
 from services.apero_lifecycle import AperoStartConflict, start_scheduled_apero_orchestrated
@@ -26,6 +26,7 @@ from services.squads import create_squad as create_squad_service
 from services.squads import join_squad as join_squad_service
 from services.beer_call_participation import ParticipationConflict, join_beer_call as join_beer_call_service
 from services.beer_call_participation import decline_beer_call as decline_beer_call_service
+from services.excuse_reactions import get_excuse_reaction_states, toggle_excuse_reaction
 from services.gamification import handle_ia_fraud, award_badge, check_and_award_ghost_badges, apply_apero_start_rewards, apply_beer_call_creation_rewards, apply_beer_call_join_rewards
 from services.notifications import send_push_notifications, notify_scheduled_apero, notify_started_scheduled_apero
 from services.photo_validation import is_drink_detected, calculate_geodistance, validate_image_file
@@ -517,6 +518,8 @@ def get_beer_call_worlds(
         joinedload(AperoParticipant.user)
     ).filter(AperoParticipant.apero_id == actual_apero_id).all()
 
+    reaction_states = get_excuse_reaction_states(db, actual_apero_id, current_user.id)
+
     bar_participants = []
     piscine_participants = []
     responded_user_ids = set()
@@ -542,7 +545,8 @@ def get_beer_call_worlds(
                 "avatar_config": user.avatar_config or {},
                 "avatar_sprites": avatar_sprites_for(user),
                 "excuse": p.excuse,
-                "declined_at": datetime.now(timezone.utc)
+                "declined_at": datetime.now(timezone.utc),
+                "reactions": reaction_states.get(p.id, {"counts": {}, "mine": None}),
             })
 
     # 4. Trouver les Fantômes (Le Dodo) sans requêtes SQL additionnelles
@@ -576,6 +580,52 @@ def get_beer_call_worlds(
             }
         }
     }
+
+
+@router.post(
+    "/{squad_id}/beer-calls/{beer_call_id}/worlds/piscine/{target_user_id}/reaction",
+    response_model=ExcuseReactionState,
+)
+def react_to_excuse(
+        squad_id: int,
+        beer_call_id: str,
+        target_user_id: str,
+        reaction_data: ExcuseReactionUpdate,
+        background_tasks: BackgroundTasks,
+        db: Session = Depends(get_db),
+        current_user: User = Depends(get_current_user),
+):
+    actual_apero_id = int(beer_call_id.replace("bc_", ""))
+    raw_target = target_user_id[2:] if target_user_id.startswith("u_") else target_user_id
+    if not raw_target.isdigit() or int(raw_target) <= 0:
+        raise HTTPException(status_code=422, detail="Participant invalide.")
+
+    try:
+        state = toggle_excuse_reaction(
+            db,
+            current_user,
+            squad_id,
+            actual_apero_id,
+            int(raw_target),
+            reaction_data.reaction,
+        )
+    except ParticipationConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    # Invalidation temps réel existante, sans push ni contenu privé :
+    # les autres membres de la squad rechargent les compteurs de la Piscine.
+    background_tasks.add_task(
+        manager.broadcast_to_squad,
+        squad_id,
+        {"type": "REFRESH_SQUAD", "action": "REACTION"},
+    )
+    return state
 
 
 @router.get("/{squad_id}/member-locations", response_model=List[MemberLocationResponse])
