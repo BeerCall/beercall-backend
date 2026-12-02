@@ -14,6 +14,7 @@ from typing import Any, Dict
 
 import firebase_admin
 from firebase_admin import credentials, db as firebase_db
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from models.apero import Apero
@@ -75,12 +76,22 @@ def _identity_app() -> Any:
                 options={
                     "projectId": LOCAL_PROJECT_ID,
                     "databaseURL": f"http://firebase:9000/?ns={LOCAL_PROJECT_ID}",
+                    # Borne par requête du client Admin local. Les retries du
+                    # SDK peuvent dépasser ce délai ; ce n'est pas une borne
+                    # totale de la requête applicative.
+                    "httpTimeout": 5,
                 },
                 name=_LOCAL_APP_NAME,
             )
 
 
 def _snapshot_for_user(db: Session, user_id: int, sql_expires_ms: int) -> Dict[str, Any]:
+    # Timeout de verrou local à la transaction PostgreSQL uniquement. Aucun
+    # réglage global, aucun effet SQLite/incompatible.
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name == "postgresql":
+        db.execute(text("SET LOCAL lock_timeout = '2s'"))
+
     # Le verrou SQL sérialise les renouvellements d'un même utilisateur : un
     # snapshot plus ancien ne peut pas écraser un snapshot plus récent.
     locked = db.query(User).filter(User.id == user_id).with_for_update().first()
@@ -150,6 +161,10 @@ def issue_local_firebase_token(db: Session, user: User, sql_expires_ms: int) -> 
         app = _identity_app()
         snapshot = _snapshot_for_user(db, user.id, sql_expires_ms)
         firebase_db.reference(f"acl/users/{int(user.id)}", app=app).set(snapshot)
+        # L'écriture ACL peut avoir duré : ne jamais délivrer une lease déjà
+        # expirée, même si le snapshot SQL était valide au départ.
+        if int(time.time() * 1000) >= int(snapshot["valid_until_ms"]):
+            raise FirebaseIdentityUnavailable("Lease expired before token delivery.")
     except Exception as exc:
         db.rollback()
         if isinstance(exc, (FirebaseIdentityUnavailable, LookupError)):
