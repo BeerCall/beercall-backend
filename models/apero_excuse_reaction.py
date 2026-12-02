@@ -1,5 +1,5 @@
 from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, UniqueConstraint
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import backref, relationship
 from sqlalchemy.sql import func
 
 from db.database import Base
@@ -36,5 +36,12 @@ class AperoExcuseReaction(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), onupdate=func.now(), nullable=True)
 
-    participant = relationship("AperoParticipant", backref="excuse_reactions")
-    reactor = relationship("User")
+    participant = relationship(
+        "AperoParticipant",
+        backref=backref(
+            "excuse_reactions",
+            cascade="all, delete-orphan",
+            passive_deletes=True,
+        ),
+    )
+    reactor = relationship("User", passive_deletes=True)
