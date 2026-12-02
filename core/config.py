@@ -13,8 +13,8 @@ PHOTO_DETECTOR_MODE = os.getenv("PHOTO_DETECTOR_MODE", "yolo")
 
 
 def validate_photo_detector_config() -> None:
-    if APP_ENV not in {"development", "test", "production"}:
-        raise ValueError("APP_ENV must be development, test or production")
+    if APP_ENV not in {"development", "test", "production", "local"}:
+        raise ValueError("APP_ENV must be development, test, production or local")
     if PHOTO_DETECTOR_MODE not in {"yolo", "always_accept"}:
         raise ValueError("PHOTO_DETECTOR_MODE must be yolo or always_accept")
     if PHOTO_DETECTOR_MODE == "always_accept" and APP_ENV != "test":
