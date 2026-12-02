@@ -138,7 +138,9 @@ def _unsigned_local_custom_token(uid: str) -> str:
         "uid": uid,
         "sub": uid,
         "iss": "beercall-local-emulator",
-        "aud": LOCAL_PROJECT_ID,
+        # Firebase custom tokens use this protocol audience, even in the
+        # emulator. The target project is selected by the local Auth instance.
+        "aud": "https://identitytoolkit.googleapis.com/google.identity.identitytoolkit.v1.IdentityToolkit",
         "iat": now,
         "exp": now + 3600,
     }
