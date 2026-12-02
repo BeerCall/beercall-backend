@@ -1,17 +1,18 @@
-"""Notifications de réaction (chat RTDB via Admin, excuse SQL).
+"""Notifications de réaction (chat RTDB local via Admin, excuse SQL).
 
 Contrat conservateur : au plus une alerte par couple (réacteur, contenu), tous
 choix d'icône confondus, portée par une clé serveur persistée. La réaction chat
-est relue dans RTDB (lecture seule) ; le client ne fournit ni destinataire, ni
-auteur, ni texte. D reste best-effort : une requête perdue ne rejoue pas.
+est relue sur l'émulateur RTDB local (lecture seule, timeout explicite, aucun
+retry) ; le client ne fournit ni destinataire, ni auteur, ni texte.
 """
 from __future__ import annotations
 
+import json
 import re
+import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from firebase_admin import db as firebase_db
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -26,11 +27,14 @@ PUSH_KIND = "reaction_notify_v1"
 TARGET_CHAT = "chat_message"
 TARGET_EXCUSE = "excuse"
 PUSH_NOT_AFTER_DELAY = timedelta(minutes=10)
+EMULATOR_BASE_URL = "http://firebase:9000"
+READ_TIMEOUT_SECONDS = 3.0
+MAX_READ_BYTES = 262_144
 _SEGMENT = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 class ReactionNotificationUnavailable(RuntimeError):
-    """Lecture RTDB Admin indisponible : la requête peut être retentée."""
+    """Lecture RTDB locale indisponible : la requête peut être retentée."""
 
 
 def is_notifiable_reaction(reaction: str) -> bool:
@@ -65,23 +69,42 @@ def _message_path(squad_id: int, beer_call_id: int | None, message_id: str) -> s
     return f"squads/{squad_id}/beer-calls/bc_{beer_call_id}/messages/{message_id}"
 
 
-def read_chat_reaction(squad_id: int, beer_call_id: int | None, message_id: str,
-                       actor_id: int) -> tuple[int, str | None] | None:
-    """Lit le message et la réaction personnelle via l'app Admin locale.
+def _read_local_rtdb(path: str) -> object:
+    """Lecture REST locale bornée, sans retry ni repli production.
 
-    Lève `ReactionNotificationUnavailable` si la configuration ou la lecture
-    échoue ; renvoie None si le message n'existe pas ou est mal formé.
+    - Garde `_require_local_config()` (mode local strict, credentials prod refusés).
+    - URL fixe vers l'émulateur interne, chemin construit uniquement à partir
+      d'identifiants validés ; `access_token=owner` est la voie Admin de
+      l'émulateur local (jamais utilisé en production).
+    - Une connexion + réponse tiennent dans `READ_TIMEOUT_SECONDS` ; aucune
+      tentative supplémentaire n'est faite par ce client.
     """
     try:
-        app = firebase_identity._identity_app()
-    except Exception as exc:  # configuration locale/prod indisponible
-        raise ReactionNotificationUnavailable("Lecture RTDB indisponible") from exc
+        firebase_identity._require_local_config()
+    except Exception as exc:
+        raise ReactionNotificationUnavailable("Mode RTDB local indisponible") from exc
+    url = (
+        f"{EMULATOR_BASE_URL}/{path}.json"
+        f"?ns={firebase_identity.LOCAL_PROJECT_ID}&access_token=owner"
+    )
     try:
-        snapshot = firebase_db.reference(
-            _message_path(squad_id, beer_call_id, message_id), app=app,
-        ).get()
+        request = urllib.request.Request(url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(request, timeout=READ_TIMEOUT_SECONDS) as response:
+            raw = response.read(MAX_READ_BYTES + 1)
     except Exception as exc:
         raise ReactionNotificationUnavailable("Lecture RTDB indisponible") from exc
+    if len(raw) > MAX_READ_BYTES:
+        raise ReactionNotificationUnavailable("Réponse RTDB trop volumineuse")
+    try:
+        return json.loads(raw.decode("utf-8") or "null")
+    except Exception as exc:
+        raise ReactionNotificationUnavailable("Réponse RTDB illisible") from exc
+
+
+def read_chat_reaction(squad_id: int, beer_call_id: int | None, message_id: str,
+                       actor_id: int) -> tuple[int, str | None] | None:
+    """Lit le message et la réaction personnelle (lecture locale bornée)."""
+    snapshot = _read_local_rtdb(_message_path(squad_id, beer_call_id, message_id))
     if not isinstance(snapshot, dict):
         return None
     raw_author = snapshot.get("userId")
@@ -94,6 +117,15 @@ def read_chat_reaction(squad_id: int, beer_call_id: int | None, message_id: str,
     if not isinstance(current, str):
         current = None
     return author_id, current
+
+
+def _ledger_exists(db: Session, actor_id: int, target_kind: str,
+                   target_ref: str) -> bool:
+    return db.query(ReactionNotificationLedger.id).filter(
+        ReactionNotificationLedger.actor_id == actor_id,
+        ReactionNotificationLedger.target_kind == target_kind,
+        ReactionNotificationLedger.target_ref == target_ref,
+    ).first() is not None
 
 
 def _ledger_once(db: Session, actor_id: int, target_kind: str, target_ref: str) -> bool:
@@ -161,8 +193,8 @@ def notify_chat_reaction(db: Session, actor: User, squad_id: int,
                          reaction: str) -> bool:
     """Enregistre au plus une alerte pour ce couple (réacteur, contenu chat).
 
-    Lève ReactionNotificationUnavailable si la lecture RTDB ne peut pas être
-    faite ; le routeur traduit alors en 503 pour un retry frontend borné.
+    Lève ReactionNotificationUnavailable si la lecture locale échoue ; le
+    routeur traduit en 503 pour un retry frontend borné (jamais de toggle).
     """
     if not _safe_segment(message_id):
         raise ValueError("Identifiant de message invalide")
@@ -174,6 +206,11 @@ def notify_chat_reaction(db: Session, actor: User, squad_id: int,
         apero = db.get(Apero, beer_call_id)
         if apero is None or apero.squad_id != squad_id:
             raise LookupError("Apéro introuvable dans cette squad.")
+
+    target_ref = _chat_scope_ref(squad_id, beer_call_id, message_id)
+    # Alerte déjà émise pour ce contenu : inutile de relire RTDB (retries).
+    if _ledger_exists(db, actor.id, TARGET_CHAT, target_ref):
+        return False
 
     state = read_chat_reaction(squad_id, beer_call_id, message_id, actor.id)
     if state is None:
@@ -188,7 +225,6 @@ def notify_chat_reaction(db: Session, actor: User, squad_id: int,
     author = db.get(User, author_id)
     if author is None:
         return False
-    target_ref = _chat_scope_ref(squad_id, beer_call_id, message_id)
     if not _ledger_once(db, actor.id, TARGET_CHAT, target_ref):
         db.rollback()
         return False
