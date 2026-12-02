@@ -10,7 +10,24 @@ from models.squad import Squad
 from models.user import User
 
 # Catalogue fermé, identique au frontend. Toute autre valeur est refusée.
-REACTION_IDS: tuple[str, ...] = ("cheers", "laugh", "heart", "surprise", "oops", "bravo")
+REACTION_IDS: tuple[str, ...] = (
+    "tchin",
+    "pinte_dor",
+    "gorge_seche",
+    "pschitt",
+    "faux_col",
+    "cul_sec",
+    "moustache",
+)
+# Anciens identifiants locaux : lecture/nettoyage uniquement, jamais ajoutés.
+LEGACY_REACTION_IDS: tuple[str, ...] = (
+    "cheers",
+    "laugh",
+    "heart",
+    "surprise",
+    "oops",
+    "bravo",
+)
 
 
 class ReactionState(TypedDict):
@@ -96,6 +113,24 @@ def _locked_reaction(
     ).with_for_update().first()
 
 
+def _apply_reaction_change(
+    db: Session,
+    existing: AperoExcuseReaction | None,
+    participant_id: int,
+    reactor_user_id: int,
+    reaction: str,
+) -> None:
+    if reaction in LEGACY_REACTION_IDS:
+        # Un ancien ID ne peut jamais être ajouté : uniquement retiré s'il est
+        # encore la valeur personnelle courante. Le remplacement se fait avec
+        # un des 7 nouveaux IDs.
+        if existing is None or existing.reaction != reaction:
+            raise ValueError("Ancienne réaction absente : retrait impossible.")
+        db.delete(existing)
+        return
+    _apply_toggle(db, existing, participant_id, reactor_user_id, reaction)
+
+
 def toggle_excuse_reaction(
     db: Session,
     reactor: User,
@@ -104,7 +139,7 @@ def toggle_excuse_reaction(
     target_user_id: int,
     reaction: str,
 ) -> ReactionState:
-    if reaction not in REACTION_IDS:
+    if reaction not in REACTION_IDS and reaction not in LEGACY_REACTION_IDS:
         raise ValueError("Réaction inconnue.")
 
     squad = db.get(Squad, squad_id)
@@ -118,7 +153,7 @@ def toggle_excuse_reaction(
     try:
         participant = _lock_participant(db, apero_id, target_user_id)
         existing = _locked_reaction(db, participant.id, reactor.id)
-        _apply_toggle(db, existing, participant.id, reactor.id, reaction)
+        _apply_reaction_change(db, existing, participant.id, reactor.id, reaction)
         db.commit()
     except IntegrityError:
         # Filet de sécurité si une écriture hors de ce chemin contournait le
@@ -126,7 +161,7 @@ def toggle_excuse_reaction(
         db.rollback()
         participant = _lock_participant(db, apero_id, target_user_id)
         existing = _locked_reaction(db, participant.id, reactor.id)
-        _apply_toggle(db, existing, participant.id, reactor.id, reaction)
+        _apply_reaction_change(db, existing, participant.id, reactor.id, reaction)
         db.commit()
     except Exception:
         db.rollback()
