@@ -1,4 +1,5 @@
 import os
+import re
 import uuid
 from typing import List
 
@@ -47,21 +48,32 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
+# IDs SQL `Integer` PostgreSQL : signé 32 bits. Les identifiants de route sont
+# strictement ASCII et bornés avant toute conversion, pour éviter aussi bien
+# les chiffres Unicode (`²`) que les dépassements d'`int` côté base.
+_POSITIVE_SQL_ID = re.compile(r"[1-9][0-9]*")
+MAX_SQL_INTEGER = 2_147_483_647
+
+
+def _parse_positive_sql_id(raw: str, detail: str) -> int:
+    if _POSITIVE_SQL_ID.fullmatch(raw) is None:
+        raise HTTPException(status_code=422, detail=detail)
+    number = int(raw)
+    if number > MAX_SQL_INTEGER:
+        raise HTTPException(status_code=422, detail=detail)
+    return number
+
 
 def _parse_apero_id(value: str) -> int:
     """Accepte uniquement un identifiant positif, nu ou préfixé `bc_`."""
     raw = value[3:] if value.startswith("bc_") else value
-    if not raw.isdigit() or raw.startswith("0"):
-        raise HTTPException(status_code=422, detail="Identifiant d'apéro invalide.")
-    return int(raw)
+    return _parse_positive_sql_id(raw, "Identifiant d'apéro invalide.")
 
 
 def _parse_reaction_target_id(value: str) -> int:
     """Accepte uniquement un identifiant utilisateur positif, nu ou préfixé `u_`."""
     raw = value[2:] if value.startswith("u_") else value
-    if not raw.isdigit() or raw.startswith("0"):
-        raise HTTPException(status_code=422, detail="Participant invalide.")
-    return int(raw)
+    return _parse_positive_sql_id(raw, "Participant invalide.")
 
 @router.websocket("/{squad_id}/ws")
 async def websocket_squad_endpoint(websocket: WebSocket, squad_id: int):
