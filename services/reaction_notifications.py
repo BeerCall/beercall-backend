@@ -7,9 +7,10 @@ retry) ; le client ne fournit ni destinataire, ni auteur, ni texte.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import re
-import urllib.request
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -28,7 +29,7 @@ TARGET_CHAT = "chat_message"
 TARGET_EXCUSE = "excuse"
 PUSH_NOT_AFTER_DELAY = timedelta(minutes=10)
 EMULATOR_BASE_URL = "http://firebase:9000"
-READ_TIMEOUT_SECONDS = 3.0
+READ_DEADLINE_SECONDS = 3.0
 MAX_READ_BYTES = 262_144
 _SEGMENT = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
@@ -70,33 +71,67 @@ def _message_path(squad_id: int, beer_call_id: int | None, message_id: str) -> s
 
 
 def _read_local_rtdb(path: str) -> object:
-    """Lecture REST locale bornée, sans retry ni repli production.
+    """Lecture REST locale bornée par une deadline monotone unique.
 
     - Garde `_require_local_config()` (mode local strict, credentials prod refusés).
     - URL fixe vers l'émulateur interne, chemin construit uniquement à partir
       d'identifiants validés ; `access_token=owner` est la voie Admin de
       l'émulateur local (jamais utilisé en production).
-    - Une connexion + réponse tiennent dans `READ_TIMEOUT_SECONDS` ; aucune
-      tentative supplémentaire n'est faite par ce client.
+    - Deadline totale `READ_DEADLINE_SECONDS` couvrant connexion, en-têtes et
+      corps : le timeout socket est recalé sur le restant avant chaque I/O et
+      la lecture est faite par blocs avec contrôle du restant. Aucun retry,
+      aucun redirect, aucun proxy d'environnement.
+    - Limite honnête : la résolution DNS de l'hôte Docker `firebase` n'est pas
+      couverte par la deadline (résolveur embarqué, réponse immédiate en
+      pratique) ; tout le reste l'est.
     """
     try:
         firebase_identity._require_local_config()
     except Exception as exc:
         raise ReactionNotificationUnavailable("Mode RTDB local indisponible") from exc
-    url = (
-        f"{EMULATOR_BASE_URL}/{path}.json"
+    target = (
+        f"/{path}.json"
         f"?ns={firebase_identity.LOCAL_PROJECT_ID}&access_token=owner"
     )
+    deadline = time.monotonic() + READ_DEADLINE_SECONDS
+    conn = http.client.HTTPConnection("firebase", 9000, timeout=READ_DEADLINE_SECONDS)
     try:
-        request = urllib.request.Request(url, headers={"Accept": "application/json"})
-        with urllib.request.urlopen(request, timeout=READ_TIMEOUT_SECONDS) as response:
-            raw = response.read(MAX_READ_BYTES + 1)
+        conn.connect()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("deadline connexion dépassée")
+        assert conn.sock is not None
+        conn.sock.settimeout(remaining)
+        conn.request("GET", target, headers={"Accept": "application/json", "Connection": "close"})
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("deadline en-têtes dépassée")
+        conn.sock.settimeout(remaining)
+        response = conn.getresponse()
+        if response.status != 200:
+            raise ReactionNotificationUnavailable(
+                f"Réponse RTDB locale inattendue ({response.status})"
+            )
+        body = bytearray()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("deadline corps dépassée")
+            conn.sock.settimeout(remaining)
+            chunk = response.read(min(8192, MAX_READ_BYTES + 1 - len(body)))
+            if not chunk:
+                break
+            body.extend(chunk)
+            if len(body) > MAX_READ_BYTES:
+                raise ReactionNotificationUnavailable("Réponse RTDB trop volumineuse")
+    except ReactionNotificationUnavailable:
+        raise
     except Exception as exc:
         raise ReactionNotificationUnavailable("Lecture RTDB indisponible") from exc
-    if len(raw) > MAX_READ_BYTES:
-        raise ReactionNotificationUnavailable("Réponse RTDB trop volumineuse")
+    finally:
+        conn.close()
     try:
-        return json.loads(raw.decode("utf-8") or "null")
+        return json.loads(body.decode("utf-8") or "null")
     except Exception as exc:
         raise ReactionNotificationUnavailable("Réponse RTDB illisible") from exc
 
