@@ -56,7 +56,10 @@ MAX_SQL_INTEGER = 2_147_483_647
 
 
 def _parse_positive_sql_id(raw: str, detail: str) -> int:
-    if _POSITIVE_SQL_ID.fullmatch(raw) is None:
+    # Refus AVANT int() : une chaîne de plus de 10 chiffres dépasse de toute
+    # façon l'Integer PostgreSQL et Python peut refuser la conversion au-delà
+    # de sa limite interne (~4300 chiffres).
+    if len(raw) > 10 or _POSITIVE_SQL_ID.fullmatch(raw) is None:
         raise HTTPException(status_code=422, detail=detail)
     number = int(raw)
     if number > MAX_SQL_INTEGER:
