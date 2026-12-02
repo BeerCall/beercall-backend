@@ -376,6 +376,18 @@ async def realtime_relay_loop(
                                         continue
                                 else:
                                     all_terminal = False
+                            elif push_kind == "reaction_notify_v1":
+                                if event_type == "REACTION" and action == "CREATE":
+                                    # Réaction : jamais diffusée, notification privée.
+                                    try:
+                                        all_terminal = await asyncio.to_thread(
+                                            dispatch_discussion_pushes, event_id, consumer="api"
+                                        )
+                                    except PushDispatchBusy:
+                                        # Contention is neutral: keep pending, no penalty.
+                                        continue
+                                else:
+                                    all_terminal = False
                             else:
                                 # Unknown, empty or mistyped private kind: pending,
                                 # no broadcast and no acknowledgement.

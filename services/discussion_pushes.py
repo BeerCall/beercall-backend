@@ -19,7 +19,7 @@ from services.notifications import PushRetryableError, send_durable_push
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_PUSH_KINDS = frozenset({"photo_comment_v1", "apero_invitation_v1"})
+SUPPORTED_PUSH_KINDS = frozenset({"photo_comment_v1", "apero_invitation_v1", "reaction_notify_v1"})
 
 
 class PushDispatchBusy(RuntimeError):
@@ -70,6 +70,8 @@ def _valid_envelope(payload: dict, event_id: object) -> Optional[dict]:
         return _valid_photo_envelope(payload, event_id)
     if kind == "apero_invitation_v1":
         return _valid_invitation_envelope(payload, event_id)
+    if kind == "reaction_notify_v1":
+        return _valid_reaction_envelope(payload, event_id)
     return None
 
 
@@ -237,6 +239,85 @@ def _valid_invitation_envelope(payload: dict, event_id: object) -> Optional[dict
         "apero_id": apero_id,
         "invitation_id": invitation_id,
         "recipient_id": recipient_id,
+    }
+
+
+def _valid_reaction_envelope(payload: dict, event_id: object) -> Optional[dict]:
+    """Enveloppe fermée reaction_notify_v1 : un seul destinataire, texte neutre."""
+    from services.excuse_reactions import LEGACY_REACTION_IDS, REACTION_IDS
+
+    if payload.get("type") != "REACTION" or payload.get("action") != "CREATE":
+        return None
+    recipients = payload.get("push_recipients")
+    if not isinstance(recipients, list) or len(recipients) != 1:
+        return None
+    recipient_id = _strict_positive_id(recipients[0])
+    if recipient_id is None:
+        return None
+    target_kind = payload.get("target_kind")
+    if target_kind not in {"chat_message", "excuse"}:
+        return None
+    target_ref = payload.get("target_ref")
+    if not isinstance(target_ref, str) or not (1 <= len(target_ref) <= 128):
+        return None
+    reaction = payload.get("reaction_id")
+    if reaction not in REACTION_IDS or reaction in LEGACY_REACTION_IDS:
+        return None
+
+    completed = payload.get("push_completed", [])
+    if not isinstance(completed, list):
+        return None
+    validated_completed = []
+    for value in completed:
+        parsed = _strict_positive_id(value)
+        if parsed is None:
+            return None
+        validated_completed.append(parsed)
+    rejected = payload.get("push_rejected", {})
+    if not _valid_rejected(rejected):
+        return None
+    completed_set = set(validated_completed)
+    rejected_set = {int(key) for key in rejected}
+    recipient_set = {recipient_id}
+    if completed_set & rejected_set:
+        return None
+    if not completed_set <= recipient_set or not rejected_set <= recipient_set:
+        return None
+
+    not_after = _parse_utc(payload.get("push_not_after"))
+    if not_after is None:
+        return None
+    message = payload.get("push_message")
+    if not isinstance(message, dict):
+        return None
+    title = message.get("title")
+    body = message.get("body")
+    data = message.get("data")
+    if not isinstance(title, str) or not title:
+        return None
+    if not isinstance(body, str) or not body:
+        return None
+    if not isinstance(data, dict):
+        return None
+    if _normalized(data.get("type")) != "reaction":
+        return None
+    if _normalized(data.get("event_id")) != _normalized(event_id):
+        return None
+    if _normalized(data.get("target_ref")) != _normalized(target_ref):
+        return None
+
+    return {
+        "kind": "reaction_notify_v1",
+        "recipients": [recipient_id],
+        "completed": validated_completed,
+        "rejected": dict(rejected),
+        "not_after": not_after,
+        "title": title,
+        "body": body,
+        "data": data,
+        "target_kind": target_kind,
+        "target_ref": target_ref,
+        "reaction_id": reaction,
     }
 
 
@@ -433,7 +514,11 @@ def dispatch_discussion_pushes(event_id: object, consumer: str = "unknown",
                 recipients = envelope["recipients"]
                 kind = envelope["kind"]
 
-                if kind == "photo_comment_v1":
+                if kind == "reaction_notify_v1":
+                    # Contexte construit côté serveur ; l'appartenance du
+                    # destinataire reste revérifiée juste avant l'envoi.
+                    pass
+                elif kind == "photo_comment_v1":
                     comment = db.get(ProofPhotoComment, envelope["comment_id"])
                     if comment is None:
                         if terminal_only:
@@ -536,7 +621,7 @@ def dispatch_discussion_pushes(event_id: object, consumer: str = "unknown",
                     db.commit()
                     continue
 
-                if kind == "photo_comment_v1":
+                if kind in {"photo_comment_v1", "reaction_notify_v1"}:
                     squad = db.query(Squad).filter(Squad.id == event.squad_id).first()
                     if squad is None:
                         result = _mark_all_rejected(db, event, payload, recipients, completed, rejected, "recipient_missing")

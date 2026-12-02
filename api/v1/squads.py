@@ -637,6 +637,7 @@ def react_to_excuse(
             actual_apero_id,
             target_id,
             reaction_data.reaction,
+            reaction_data.operation_id,
         )
     except ParticipationConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc))

@@ -1,5 +1,6 @@
 from datetime import datetime
 from typing import List, Optional, Dict, Any
+from uuid import UUID
 
 from pydantic import BaseModel, Field, validator
 from schemas.avatar_sprites import AvatarSprites
@@ -54,6 +55,7 @@ class ExcuseReactionState(BaseModel):
 
 class ExcuseReactionUpdate(BaseModel):
     reaction: str = Field(min_length=1, max_length=16)
+    operation_id: Optional[UUID] = None
 
 
 class WorldParticipant(BaseModel):

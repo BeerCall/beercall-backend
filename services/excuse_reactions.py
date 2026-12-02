@@ -1,4 +1,5 @@
 from collections import defaultdict
+import hashlib
 from typing import Dict, TypedDict
 
 from sqlalchemy.exc import IntegrityError
@@ -6,8 +7,10 @@ from sqlalchemy.orm import Session
 
 from models.apero import Apero, AperoParticipant, ParticipationStatus
 from models.apero_excuse_reaction import AperoExcuseReaction
+from models.reaction_ledger import ReactionOperation
 from models.squad import Squad
 from models.user import User
+from services.reaction_notifications import enqueue_excuse_reaction
 
 # Catalogue fermé, identique au frontend. Toute autre valeur est refusée.
 REACTION_IDS: tuple[str, ...] = (
@@ -138,6 +141,7 @@ def toggle_excuse_reaction(
     apero_id: int,
     target_user_id: int,
     reaction: str,
+    operation_id: object | None = None,
 ) -> ReactionState:
     if reaction not in REACTION_IDS and reaction not in LEGACY_REACTION_IDS:
         raise ValueError("Réaction inconnue.")
@@ -150,21 +154,44 @@ def toggle_excuse_reaction(
     if not apero or apero.squad_id != squad_id:
         raise LookupError("Apéro introuvable dans cette squad.")
 
+    fingerprint = hashlib.sha256(
+        f"{squad_id}:{apero_id}:{target_user_id}:{reaction}".encode()
+    ).hexdigest()
+    if operation_id is not None:
+        stored = db.query(ReactionOperation).filter(
+            ReactionOperation.actor_id == reactor.id,
+            ReactionOperation.operation_id == operation_id,
+        ).first()
+        if stored is not None:
+            if stored.fingerprint != fingerprint:
+                raise ValueError("Identifiant d'opération déjà utilisé.")
+            return stored.result
+
+    def _apply_once() -> ReactionState:
+        participant = _lock_participant(db, apero_id, target_user_id)
+        existing = _locked_reaction(db, participant.id, reactor.id)
+        previous = existing.reaction if existing is not None else None
+        _apply_reaction_change(db, existing, participant.id, reactor.id, reaction)
+        state = _state_for_participant(db, participant.id, reactor.id)
+        if reaction in REACTION_IDS and reaction != previous:
+            # Création ou remplacement réussi : même transaction que l'écriture.
+            enqueue_excuse_reaction(db, reactor, participant, apero, reaction)
+        if operation_id is not None:
+            db.add(ReactionOperation(
+                actor_id=reactor.id,
+                operation_id=operation_id,
+                fingerprint=fingerprint,
+                result=state,
+            ))
+        db.commit()
+        return state
+
     try:
-        participant = _lock_participant(db, apero_id, target_user_id)
-        existing = _locked_reaction(db, participant.id, reactor.id)
-        _apply_reaction_change(db, existing, participant.id, reactor.id, reaction)
-        db.commit()
+        return _apply_once()
     except IntegrityError:
-        # Filet de sécurité si une écriture hors de ce chemin contournait le
-        # verrou : on relit l'état autoritaire après rollback et on réapplique.
+        # Filet de sûreté : relecture autoritaire puis réapplication unique.
         db.rollback()
-        participant = _lock_participant(db, apero_id, target_user_id)
-        existing = _locked_reaction(db, participant.id, reactor.id)
-        _apply_reaction_change(db, existing, participant.id, reactor.id, reaction)
-        db.commit()
+        return _apply_once()
     except Exception:
         db.rollback()
         raise
-
-    return _state_for_participant(db, participant.id, reactor.id)
