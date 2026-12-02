@@ -157,19 +157,26 @@ def toggle_excuse_reaction(
     fingerprint = hashlib.sha256(
         f"{squad_id}:{apero_id}:{target_user_id}:{reaction}".encode()
     ).hexdigest()
-    if operation_id is not None:
-        stored = db.query(ReactionOperation).filter(
+
+    def _stored_operation() -> ReactionOperation | None:
+        if operation_id is None:
+            return None
+        return db.query(ReactionOperation).filter(
             ReactionOperation.actor_id == reactor.id,
             ReactionOperation.operation_id == operation_id,
         ).first()
+
+    try:
+        # Verrou d'abord : deux commandes concurrentes sur la même cible sont
+        # sérialisées, la seconde relit le journal après le commit de la première.
+        participant = _lock_participant(db, apero_id, target_user_id)
+        existing = _locked_reaction(db, participant.id, reactor.id)
+        stored = _stored_operation()
         if stored is not None:
             if stored.fingerprint != fingerprint:
                 raise ValueError("Identifiant d'opération déjà utilisé.")
             return stored.result
 
-    def _apply_once() -> ReactionState:
-        participant = _lock_participant(db, apero_id, target_user_id)
-        existing = _locked_reaction(db, participant.id, reactor.id)
         previous = existing.reaction if existing is not None else None
         _apply_reaction_change(db, existing, participant.id, reactor.id, reaction)
         state = _state_for_participant(db, participant.id, reactor.id)
@@ -185,13 +192,17 @@ def toggle_excuse_reaction(
             ))
         db.commit()
         return state
-
-    try:
-        return _apply_once()
     except IntegrityError:
-        # Filet de sûreté : relecture autoritaire puis réapplication unique.
+        # Conflit d'unicité : soit le journal de commande (même acteur/op),
+        # soit une écriture concurrente de réaction. Aucune réapplication
+        # aveugle : on relit la commande mémorisée.
         db.rollback()
-        return _apply_once()
+        stored = _stored_operation()
+        if stored is not None:
+            if stored.fingerprint != fingerprint:
+                raise ValueError("Identifiant d'opération déjà utilisé.")
+            return stored.result
+        raise
     except Exception:
         db.rollback()
         raise

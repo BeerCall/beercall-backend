@@ -21,6 +21,7 @@ import models.realtime_event # noqa
 import models.avatar_render_job # noqa
 import models.photo_comment # noqa
 import models.apero_invitation # noqa
+import models.reaction_ledger # noqa
 config = context.config
 
 # ==========================================

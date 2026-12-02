@@ -29,6 +29,10 @@ PUSH_NOT_AFTER_DELAY = timedelta(minutes=10)
 _SEGMENT = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
+class ReactionNotificationUnavailable(RuntimeError):
+    """Lecture RTDB Admin indisponible : la requête peut être retentée."""
+
+
 def is_notifiable_reaction(reaction: str) -> bool:
     from services.excuse_reactions import LEGACY_REACTION_IDS, REACTION_IDS
 
@@ -48,25 +52,36 @@ def _safe_segment(value: str) -> bool:
     return bool(_SEGMENT.fullmatch(value or ""))
 
 
-def _message_path(squad_id: int, beer_call_id: int, message_id: str) -> str:
+def _chat_scope_ref(squad_id: int, beer_call_id: int | None, message_id: str) -> str:
+    if beer_call_id is None:
+        return f"global:{squad_id}:{message_id}"
+    return f"bc:{squad_id}:{beer_call_id}:{message_id}"
+
+
+def _message_path(squad_id: int, beer_call_id: int | None, message_id: str) -> str:
     # Le client nomme l'apéro `bc_<id>` dans l'URL et dans RTDB.
+    if beer_call_id is None:
+        return f"squads/{squad_id}/messages/{message_id}"
     return f"squads/{squad_id}/beer-calls/bc_{beer_call_id}/messages/{message_id}"
 
 
-def read_chat_reaction(squad_id: int, beer_call_id: int, message_id: str,
+def read_chat_reaction(squad_id: int, beer_call_id: int | None, message_id: str,
                        actor_id: int) -> tuple[int, str | None] | None:
     """Lit le message et la réaction personnelle via l'app Admin locale.
 
-    Fail-closed : toute indisponibilité RTDB renvoie None et n'émet rien.
+    Lève `ReactionNotificationUnavailable` si la configuration ou la lecture
+    échoue ; renvoie None si le message n'existe pas ou est mal formé.
     """
     try:
         app = firebase_identity._identity_app()
-    except Exception:
-        return None
+    except Exception as exc:  # configuration locale/prod indisponible
+        raise ReactionNotificationUnavailable("Lecture RTDB indisponible") from exc
     try:
-        snapshot = firebase_db.reference(_message_path(squad_id, beer_call_id, message_id), app=app).get()
-    except Exception:
-        return None
+        snapshot = firebase_db.reference(
+            _message_path(squad_id, beer_call_id, message_id), app=app,
+        ).get()
+    except Exception as exc:
+        raise ReactionNotificationUnavailable("Lecture RTDB indisponible") from exc
     if not isinstance(snapshot, dict):
         return None
     raw_author = snapshot.get("userId")
@@ -94,11 +109,28 @@ def _ledger_once(db: Session, actor_id: int, target_kind: str, target_ref: str) 
         return False
 
 
-def _enqueue(db: Session, *, squad_id: int, beer_call_id: int, actor: User,
+def _enqueue(db: Session, *, squad_id: int, beer_call_id: int | None, actor: User,
              author_id: int, target_kind: str, target_ref: str,
-             reaction: str, label: str) -> None:
+             reaction: str, label: str,
+             message_id: str | None = None,
+             participant_id: int | None = None) -> None:
     event_id = uuid.uuid4()
     now = _utc_now()
+    data = {
+        "type": "reaction",
+        "squad_id": str(squad_id),
+        "target_kind": target_kind,
+        "target_ref": target_ref,
+        "reaction_id": reaction,
+        "actor_id": str(actor.id),
+        "event_id": str(event_id),
+    }
+    if beer_call_id is not None:
+        data["beer_call_id"] = f"bc_{beer_call_id}"
+    if message_id is not None:
+        data["message_id"] = message_id
+    if participant_id is not None:
+        data["participant_id"] = str(participant_id)
     db.add(RealtimeEvent(
         id=event_id,
         squad_id=squad_id,
@@ -118,29 +150,30 @@ def _enqueue(db: Session, *, squad_id: int, beer_call_id: int, actor: User,
             "push_message": {
                 "title": "Nouvelle réaction",
                 "body": f"{actor.username} a réagi à ton {label}",
-                "data": {
-                    "type": "reaction",
-                    "squad_id": str(squad_id),
-                    "beer_call_id": f"bc_{beer_call_id}",
-                    "target_kind": target_kind,
-                    "target_ref": target_ref,
-                    "event_id": str(event_id),
-                },
+                "data": data,
             },
         },
     ))
 
 
 def notify_chat_reaction(db: Session, actor: User, squad_id: int,
-                         beer_call_id: int, message_id: str,
+                         beer_call_id: int | None, message_id: str,
                          reaction: str) -> bool:
-    """Enregistre au plus une alerte pour ce couple (réacteur, message)."""
+    """Enregistre au plus une alerte pour ce couple (réacteur, contenu chat).
+
+    Lève ReactionNotificationUnavailable si la lecture RTDB ne peut pas être
+    faite ; le routeur traduit alors en 503 pour un retry frontend borné.
+    """
     if not _safe_segment(message_id):
         raise ValueError("Identifiant de message invalide")
     if not is_notifiable_reaction(reaction):
         raise ValueError("Réaction non notifiable")
     if not _membership(db, squad_id, actor.id):
         raise PermissionError("Tu ne fais pas partie de cette Squad.")
+    if beer_call_id is not None:
+        apero = db.get(Apero, beer_call_id)
+        if apero is None or apero.squad_id != squad_id:
+            raise LookupError("Apéro introuvable dans cette squad.")
 
     state = read_chat_reaction(squad_id, beer_call_id, message_id, actor.id)
     if state is None:
@@ -155,12 +188,13 @@ def notify_chat_reaction(db: Session, actor: User, squad_id: int,
     author = db.get(User, author_id)
     if author is None:
         return False
-    if not _ledger_once(db, actor.id, TARGET_CHAT, message_id):
+    target_ref = _chat_scope_ref(squad_id, beer_call_id, message_id)
+    if not _ledger_once(db, actor.id, TARGET_CHAT, target_ref):
         db.rollback()
         return False
     _enqueue(db, squad_id=squad_id, beer_call_id=beer_call_id, actor=actor,
-             author_id=author_id, target_kind=TARGET_CHAT, target_ref=message_id,
-             reaction=reaction, label="message")
+             author_id=author_id, target_kind=TARGET_CHAT, target_ref=target_ref,
+             reaction=reaction, label="message", message_id=message_id)
     db.commit()
     return True
 
@@ -185,5 +219,6 @@ def enqueue_excuse_reaction(db: Session, actor: User, participant: AperoParticip
         return False
     _enqueue(db, squad_id=apero.squad_id, beer_call_id=apero.id, actor=actor,
              author_id=participant.user_id, target_kind=TARGET_EXCUSE,
-             target_ref=target_ref, reaction=reaction, label="excuse")
+             target_ref=target_ref, reaction=reaction, label="excuse",
+             participant_id=participant.id)
     return True

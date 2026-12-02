@@ -263,6 +263,12 @@ def _valid_reaction_envelope(payload: dict, event_id: object) -> Optional[dict]:
     reaction = payload.get("reaction_id")
     if reaction not in REACTION_IDS or reaction in LEGACY_REACTION_IDS:
         return None
+    actor_id = _strict_positive_id(payload.get("actor_id"))
+    if actor_id is None or actor_id == recipient_id:
+        return None
+    actor_username = payload.get("actor_username")
+    if not isinstance(actor_username, str) or not (1 <= len(actor_username) <= 64):
+        return None
 
     completed = payload.get("push_completed", [])
     if not isinstance(completed, list):
@@ -305,6 +311,26 @@ def _valid_reaction_envelope(payload: dict, event_id: object) -> Optional[dict]:
         return None
     if _normalized(data.get("target_ref")) != _normalized(target_ref):
         return None
+    if _normalized(data.get("target_kind")) != _normalized(target_kind):
+        return None
+    if _normalized(data.get("reaction_id")) != _normalized(reaction):
+        return None
+    if _strict_positive_id(data.get("actor_id")) != actor_id:
+        return None
+    squad_ref = data.get("squad_id")
+    if not isinstance(squad_ref, str) or not squad_ref.isdigit():
+        return None
+    if target_kind == "chat_message":
+        message_id = data.get("message_id")
+        if not isinstance(message_id, str) or not (1 <= len(message_id) <= 64):
+            return None
+    else:
+        if _strict_positive_id(data.get("participant_id")) is None:
+            return None
+    beer_ref = data.get("beer_call_id")
+    if beer_ref is not None:
+        if not isinstance(beer_ref, str) or not re.fullmatch(r"bc_[1-9][0-9]*", beer_ref):
+            return None
 
     return {
         "kind": "reaction_notify_v1",
@@ -515,9 +541,15 @@ def dispatch_discussion_pushes(event_id: object, consumer: str = "unknown",
                 kind = envelope["kind"]
 
                 if kind == "reaction_notify_v1":
-                    # Contexte construit côté serveur ; l'appartenance du
-                    # destinataire reste revérifiée juste avant l'envoi.
-                    pass
+                    # Contexte serveur : cohérence squad + apéro (si chat d'apéro).
+                    if _normalized(envelope["data"].get("squad_id")) != str(event.squad_id):
+                        return _exit(False, "context_mismatch")
+                    beer_ref = envelope["data"].get("beer_call_id")
+                    if beer_ref is not None:
+                        apero_id_ref = int(str(beer_ref).split("_", 1)[1])
+                        apero_ctx = db.get(Apero, apero_id_ref)
+                        if apero_ctx is None or apero_ctx.squad_id != event.squad_id:
+                            return _exit(False, "context_mismatch")
                 elif kind == "photo_comment_v1":
                     comment = db.get(ProofPhotoComment, envelope["comment_id"])
                     if comment is None:
