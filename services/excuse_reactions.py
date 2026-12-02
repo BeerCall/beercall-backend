@@ -69,6 +69,33 @@ def _apply_toggle(
         existing.reaction = reaction
 
 
+def _lock_participant(db: Session, apero_id: int, target_user_id: int) -> AperoParticipant:
+    """Verrouille la ligne de participation, même sans réaction existante.
+
+    Cette ligne est l'identité stable du contenu : elle sérialise tous les
+    toggles concurrents sur la même excuse avant toute lecture de réaction.
+    Les contrôles d'état sont refaits après l'acquisition du verrou.
+    """
+    participant = db.query(AperoParticipant).filter(
+        AperoParticipant.apero_id == apero_id,
+        AperoParticipant.user_id == target_user_id,
+    ).with_for_update().first()
+    if not participant:
+        raise LookupError("Excuse introuvable.")
+    if participant.status != ParticipationStatus.DECLINED or not (participant.excuse or "").strip():
+        raise LookupError("Cette excuse n'existe plus.")
+    return participant
+
+
+def _locked_reaction(
+    db: Session, participant_id: int, reactor_user_id: int,
+) -> AperoExcuseReaction | None:
+    return db.query(AperoExcuseReaction).filter(
+        AperoExcuseReaction.participant_id == participant_id,
+        AperoExcuseReaction.reactor_user_id == reactor_user_id,
+    ).with_for_update().first()
+
+
 def toggle_excuse_reaction(
     db: Session,
     reactor: User,
@@ -88,30 +115,21 @@ def toggle_excuse_reaction(
     if not apero or apero.squad_id != squad_id:
         raise LookupError("Apéro introuvable dans cette squad.")
 
-    participant = db.query(AperoParticipant).filter(
-        AperoParticipant.apero_id == apero_id,
-        AperoParticipant.user_id == target_user_id,
-    ).first()
-    if not participant:
-        raise LookupError("Excuse introuvable.")
-    if participant.status != ParticipationStatus.DECLINED or not (participant.excuse or "").strip():
-        raise LookupError("Cette excuse n'existe plus.")
-
-    query = db.query(AperoExcuseReaction).filter(
-        AperoExcuseReaction.participant_id == participant.id,
-        AperoExcuseReaction.reactor_user_id == reactor.id,
-    )
-    existing = query.first()
-
     try:
+        participant = _lock_participant(db, apero_id, target_user_id)
+        existing = _locked_reaction(db, participant.id, reactor.id)
         _apply_toggle(db, existing, participant.id, reactor.id, reaction)
         db.commit()
     except IntegrityError:
-        # Deux requêtes concurrentes du même utilisateur : la contrainte
-        # d'unicité garde une seule ligne, puis on applique le toggle observé.
+        # Filet de sécurité si une écriture hors de ce chemin contournait le
+        # verrou : on relit l'état autoritaire après rollback et on réapplique.
         db.rollback()
-        existing = query.first()
+        participant = _lock_participant(db, apero_id, target_user_id)
+        existing = _locked_reaction(db, participant.id, reactor.id)
         _apply_toggle(db, existing, participant.id, reactor.id, reaction)
         db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
     return _state_for_participant(db, participant.id, reactor.id)
