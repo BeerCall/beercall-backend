@@ -16,11 +16,11 @@ REACTION_IDS: tuple[str, ...] = (
     "gorge_seche",
     "pschitt",
     "faux_col",
-    "cul_sec",
     "moustache",
 )
 # Anciens identifiants locaux : lecture/nettoyage uniquement, jamais ajoutés.
 LEGACY_REACTION_IDS: tuple[str, ...] = (
+    "cul_sec",
     "cheers",
     "laugh",
     "heart",
