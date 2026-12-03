@@ -25,7 +25,7 @@ class Apero(Base):
     longitude = Column(Float, nullable=False)
     photo_path = Column(String, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
-    status = Column(Enum(AperoStatus), nullable=False, default=AperoStatus.ACTIVE, index=True)
+    status = Column(Enum(AperoStatus, native_enum=False, length=20), nullable=False, default=AperoStatus.ACTIVE, index=True)
     scheduled_for = Column(DateTime(timezone=True), nullable=True, index=True)
     started_at = Column(DateTime(timezone=True), nullable=True, index=True)
     ended_at = Column(DateTime(timezone=True), nullable=True)

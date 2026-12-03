@@ -41,7 +41,7 @@ class Skin(Base):
     gender = Column(String, nullable=False)  # ex: "Tête de Cheval"
     category = Column(String, nullable=False)  # ex: "head", "body", "accessory"
     price_caps = Column(Integer, default=0)  # Prix en capsules
-    available = Column(Boolean, nullable=False, default=True, server_default="true")
+    available = Column(Boolean, nullable=False, default=True, server_default="true", index=True)
     source = Column(String, nullable=True)  # nom de fichier courant, ex: "Men_head_Casual_0.fbx"
     updated_at = Column(
         DateTime(timezone=True),
