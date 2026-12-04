@@ -179,6 +179,8 @@ def toggle_excuse_reaction(
 
         previous = existing.reaction if existing is not None else None
         _apply_reaction_change(db, existing, participant.id, reactor.id, reaction)
+        # SessionLocal a autoflush=False : flush explicite avant lecture d'etat.
+        db.flush()
         state = _state_for_participant(db, participant.id, reactor.id)
         if reaction in REACTION_IDS and reaction != previous:
             # Création ou remplacement réussi : même transaction que l'écriture.
