@@ -57,6 +57,17 @@ def _safe_segment(value: str) -> bool:
     return bool(_SEGMENT.fullmatch(value or ""))
 
 
+def _reaction_map(value: object) -> dict[str, str]:
+    """Firebase REST rend les cles entieres denses comme tableau : [None,'tchin']."""
+    if isinstance(value, dict):
+        items = value.items()
+    elif isinstance(value, list):
+        items = ((str(index), item) for index, item in enumerate(value))
+    else:
+        return {}
+    return {str(key): item for key, item in items if isinstance(item, str)}
+
+
 def _chat_scope_ref(squad_id: int, beer_call_id: int | None, message_id: str) -> str:
     if beer_call_id is None:
         return f"global:{squad_id}:{message_id}"
@@ -134,7 +145,7 @@ async def read_chat_reaction(squad_id: int, beer_call_id: int | None, message_id
     except (TypeError, ValueError):
         return None
     reactions = snapshot.get("reactions")
-    current = reactions.get(str(actor_id)) if isinstance(reactions, dict) else None
+    current = _reaction_map(reactions).get(str(actor_id))
     if not isinstance(current, str):
         current = None
     return author_id, current
