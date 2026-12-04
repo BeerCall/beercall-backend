@@ -315,7 +315,10 @@ def _valid_reaction_envelope(payload: dict, event_id: object) -> Optional[dict]:
         return None
     if _normalized(data.get("reaction_id")) != _normalized(reaction):
         return None
-    if _strict_positive_id(data.get("actor_id")) != actor_id:
+    data_actor = data.get("actor_id")
+    if isinstance(data_actor, str) and data_actor.isdigit():
+        data_actor = int(data_actor)
+    if _strict_positive_id(data_actor) != actor_id:
         return None
     squad_ref = data.get("squad_id")
     if not isinstance(squad_ref, str) or not squad_ref.isdigit():
