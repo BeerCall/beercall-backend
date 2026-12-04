@@ -24,7 +24,7 @@ from models.user import User
 LOCAL_PROJECT_ID = "demo-beercall-local"
 _LOCAL_APP_NAME = "beercall-identity-local"
 _LEASE_MS = 60_000
-_ALLOWED_SQL_STATES = {"local"}
+_ALLOWED_SQL_STATES = {"local", "test"}  # E2E isolé : mode local explicite, production toujours refusée par les autres gardes.
 
 _lock = threading.Lock()
 
