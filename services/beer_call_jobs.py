@@ -25,12 +25,18 @@ from services.apero_lifecycle import (
     MARATHON_COOLDOWN,
     MARATHON_COOLDOWN_MESSAGE,
     aware,
-    close_marathon_aperos,
-    last_launched_apero,
+    last_created_apero,
 )
 
 logger = logging.getLogger(__name__)
 job_timing_logger = logging.getLogger("beer_job_timing")
+
+# R8 : message historique conservé pour un apéro créateur déjà actif (sans bar
+# ou au même bar) ; le délai d'une heure a son propre message.
+APERO_ALREADY_ACTIVE_MESSAGE = (
+    "Tu as déjà lancé un Beer Call il y a moins de 4 heures ! "
+    "Laisse les autres profiter de celui-ci avant d'en recréer un."
+)
 
 
 def log_job_timing(
@@ -138,29 +144,37 @@ def enqueue_beer_call_job(
         # le nom de l'apéro fourni par l'utilisateur.
         latitude, longitude = bar.latitude, bar.longitude
 
-    # 3. Valider métier (règle créateur, marathon, distance)
+    # 3. Valider métier (règle créateur, délai anti-farming, distance)
     now = datetime.now(timezone.utc)
-    user_active_apero = db.query(Apero).filter(
-        Apero.creator_id == creator_id,
-        Apero.status == AperoStatus.ACTIVE,
-        Apero.ended_at > now,
-    ).first()
-
-    # R8 : sans bar ou même bar, la limite « 1 appel par créateur / 4 h » est
-    # inchangée ; un bar différent (ou absent chez l'ancien) passe au suivant.
-    if user_active_apero is not None and (
-        bar_id is None or user_active_apero.bar_id == bar_id
-    ):
-        raise ValueError("Tu as déjà lancé un Beer Call il y a moins de 4 heures ! Laisse les autres profiter de celui-ci avant d'en recréer un.")
 
     if bar_id is not None:
-        last_launched = last_launched_apero(db, creator_id)
+        # R8 : avec un bar, plusieurs bars peuvent être menés en parallèle.
+        # Refus seulement si le créateur a déjà un apéro actif non expiré à ce
+        # même bar (toutes squads), puis délai d'une heure depuis son dernier
+        # lancement (apéro créé, tout bar et toute squad).
+        same_bar_active = db.query(Apero.id).filter(
+            Apero.creator_id == creator_id,
+            Apero.status == AperoStatus.ACTIVE,
+            Apero.ended_at > now,
+            Apero.bar_id == bar_id,
+        ).first()
+        if same_bar_active is not None:
+            raise ValueError(APERO_ALREADY_ACTIVE_MESSAGE)
+        last_created = last_created_apero(db, creator_id)
         if (
-            last_launched is not None
-            and last_launched.bar_id != bar_id
-            and aware(last_launched.started_at) > now - MARATHON_COOLDOWN
+            last_created is not None
+            and aware(last_created.created_at) > now - MARATHON_COOLDOWN
         ):
             raise ValueError(MARATHON_COOLDOWN_MESSAGE)
+    else:
+        # Sans bar : limite « 1 appel / créateur / 4 h » strictement inchangée.
+        user_active_apero = db.query(Apero).filter(
+            Apero.creator_id == creator_id,
+            Apero.status == AperoStatus.ACTIVE,
+            Apero.ended_at > now,
+        ).first()
+        if user_active_apero is not None:
+            raise ValueError(APERO_ALREADY_ACTIVE_MESSAGE)
 
     active_aperos = db.query(Apero).filter(
         Apero.squad_id == squad_id,
@@ -169,21 +183,12 @@ def enqueue_beer_call_job(
     ).all()
 
     for existing_apero in active_aperos:
-        if bar_id is not None:
-            # R8 : même bar = conflit inchangé ; un autre bar (ou sans bar)
-            # passe au suivant et sera clôturé à la finalisation.
-            if existing_apero.bar_id != bar_id:
-                continue
-            distance = calculate_geodistance(
-                latitude, longitude,
-                existing_apero.latitude, existing_apero.longitude
-            )
-            raise ValueError(f"Un Beer Call est déjà en cours tout près ({int(distance)}m) ! Rejoins-le plutôt.")
         distance = calculate_geodistance(
             latitude, longitude,
             existing_apero.latitude, existing_apero.longitude
         )
-        # D12 : lieu libre, règle des 500 m inchangée.
+        # D12 : même bar = conflit ; deux bars distincts coexistent ; un lieu
+        # libre garde la règle des 500 m.
         if proximity_conflict(bar_id, existing_apero.bar_id, distance):
             raise ValueError(f"Un Beer Call est déjà en cours tout près ({int(distance)}m) ! Rejoins-le plutôt.")
 
@@ -333,30 +338,42 @@ def process_claimed_job(db_factory, job_id: uuid.UUID, owner_id: str):
             # Vérifications métier sous verrou si le YOLO a réussi
             if final_status == BeerCallJobStatus.SUCCEEDED:
                 now = datetime.now(timezone.utc)
-                user_active_apero = db_finalize.query(Apero).filter(
-                    Apero.creator_id == locked_job.creator_id,
-                    Apero.status == AperoStatus.ACTIVE,
-                    Apero.ended_at > now,
-                ).first()
 
-                # R8 : sans bar ou même bar, la limite « 1 appel / créateur / 4 h »
-                # est inchangée ; un bar différent passe au suivant.
-                if user_active_apero is not None and (
-                    locked_job.bar_id is None
-                    or user_active_apero.bar_id == locked_job.bar_id
-                ):
-                    final_status = BeerCallJobStatus.REJECTED
-                    error_message = "Tu as déjà lancé un Beer Call il y a moins de 4 heures ! Laisse les autres profiter de celui-ci avant d'en recréer un."
-
-                if final_status == BeerCallJobStatus.SUCCEEDED and locked_job.bar_id is not None:
-                    last_launched = last_launched_apero(db_finalize, locked_job.creator_id)
-                    if (
-                        last_launched is not None
-                        and last_launched.bar_id != locked_job.bar_id
-                        and aware(last_launched.started_at) > now - MARATHON_COOLDOWN
-                    ):
+                if locked_job.bar_id is not None:
+                    # R8 : avec un bar, plusieurs bars coexistent ; refus si le
+                    # créateur a déjà un apéro actif non expiré à ce même bar
+                    # (toutes squads), puis délai d'une heure depuis son dernier
+                    # lancement (apéro créé, tout bar et toute squad).
+                    same_bar_active = db_finalize.query(Apero.id).filter(
+                        Apero.creator_id == locked_job.creator_id,
+                        Apero.status == AperoStatus.ACTIVE,
+                        Apero.ended_at > now,
+                        Apero.bar_id == locked_job.bar_id,
+                    ).first()
+                    if same_bar_active is not None:
                         final_status = BeerCallJobStatus.REJECTED
-                        error_message = MARATHON_COOLDOWN_MESSAGE
+                        error_message = APERO_ALREADY_ACTIVE_MESSAGE
+                    else:
+                        last_created = last_created_apero(
+                            db_finalize, locked_job.creator_id
+                        )
+                        if (
+                            last_created is not None
+                            and aware(last_created.created_at) > now - MARATHON_COOLDOWN
+                        ):
+                            final_status = BeerCallJobStatus.REJECTED
+                            error_message = MARATHON_COOLDOWN_MESSAGE
+                else:
+                    # Sans bar : limite « 1 appel / créateur / 4 h » strictement
+                    # inchangée.
+                    user_active_apero = db_finalize.query(Apero).filter(
+                        Apero.creator_id == locked_job.creator_id,
+                        Apero.status == AperoStatus.ACTIVE,
+                        Apero.ended_at > now,
+                    ).first()
+                    if user_active_apero is not None:
+                        final_status = BeerCallJobStatus.REJECTED
+                        error_message = APERO_ALREADY_ACTIVE_MESSAGE
 
                 active_aperos = db_finalize.query(Apero).filter(
                     Apero.squad_id == locked_job.squad_id,
@@ -365,23 +382,12 @@ def process_claimed_job(db_factory, job_id: uuid.UUID, owner_id: str):
                 ).all()
 
                 for existing_apero in active_aperos:
-                    if locked_job.bar_id is not None:
-                        # R8 : même bar = conflit inchangé ; un autre bar (ou
-                        # sans bar) sera clôturé à la création.
-                        if existing_apero.bar_id != locked_job.bar_id:
-                            continue
-                        distance = calculate_geodistance(
-                            locked_job.latitude, locked_job.longitude,
-                            existing_apero.latitude, existing_apero.longitude
-                        )
-                        final_status = BeerCallJobStatus.REJECTED
-                        error_message = f"Un Beer Call est déjà en cours tout près ({int(distance)}m) ! Rejoins-le plutôt."
-                        continue
                     distance = calculate_geodistance(
                         locked_job.latitude, locked_job.longitude,
                         existing_apero.latitude, existing_apero.longitude
                     )
-                    # D12 : lieu libre, règle des 500 m inchangée.
+                    # D12 : même bar = conflit ; deux bars distincts coexistent ;
+                    # un lieu libre garde la règle des 500 m.
                     if proximity_conflict(
                         locked_job.bar_id, existing_apero.bar_id, distance
                     ):
@@ -395,11 +401,6 @@ def process_claimed_job(db_factory, job_id: uuid.UUID, owner_id: str):
                 shutil.copy(input_path, apero_photo_path)
                 
                 now = datetime.now(timezone.utc)
-                # R8 : le lancement dans un bar clôt l'apéro actif d'un autre bar
-                # (ou sans bar) de la squad, avec la même fin qu'une expiration.
-                close_marathon_aperos(
-                    db_finalize, locked_job.squad_id, locked_job.bar_id, now
-                )
                 new_apero = Apero(
                     squad_id=locked_job.squad_id,
                     creator_id=locked_job.creator_id,

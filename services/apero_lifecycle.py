@@ -4,7 +4,6 @@ from typing import Callable, Optional
 import os
 import uuid
 
-from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from models.apero import Apero, AperoStatus, AperoParticipant, ParticipationStatus
@@ -17,8 +16,8 @@ from services.gamification import apply_apero_start_rewards, handle_ia_fraud
 
 APERO_DURATION = timedelta(hours=4)
 MAX_START_DISTANCE_METERS = 500
-# R8 marathon : deux lancements du même créateur à des bars différents sont
-# espacés d'au moins une heure (anti-farming).
+# R8 : un lancement avec bar est espacé d'au moins une heure du précédent
+# lancement du même créateur, tout bar et toute squad (anti-farming).
 MARATHON_COOLDOWN = timedelta(hours=1)
 MARATHON_COOLDOWN_MESSAGE = (
     "Tu as lancé un apéro il y a moins d'une heure, patiente un peu avant le bar suivant"
@@ -35,41 +34,18 @@ def aware(value: Optional[datetime]) -> Optional[datetime]:
     return value
 
 
-def last_launched_apero(db: Session, creator_id: int) -> Optional[Apero]:
-    """Dernier apéro réellement lancé par ce créateur (démarrage effectif)."""
+def last_created_apero(db: Session, creator_id: int) -> Optional[Apero]:
+    """Dernier apéro créé par ce créateur, tout bar et toute squad.
+
+    Sert au délai anti-farming d'une heure entre deux lancements avec bar : un
+    apéro programmé non encore démarré compte comme création.
+    """
     return (
         db.query(Apero)
-        .filter(Apero.creator_id == creator_id, Apero.started_at.isnot(None))
-        .order_by(Apero.started_at.desc())
+        .filter(Apero.creator_id == creator_id)
+        .order_by(Apero.created_at.desc(), Apero.id.desc())
         .first()
     )
-
-
-def close_marathon_aperos(
-    db: Session, squad_id: int, bar_id: Optional[str], now: datetime
-) -> int:
-    """R8 : clôt les apéros ACTIVE de la squad d'un autre bar (ou sans bar).
-
-    La fin réutilise la logique normale : ``status`` ENDED et ``ended_at = now``
-    pour que les traitements quotidiens (badges, récompenses) les voient comme
-    une expiration ordinaire. Ne commit pas.
-    """
-    if bar_id is None:
-        return 0
-    others = (
-        db.query(Apero)
-        .filter(
-            Apero.squad_id == squad_id,
-            Apero.status == AperoStatus.ACTIVE,
-            or_(Apero.bar_id.is_(None), Apero.bar_id != bar_id),
-        )
-        .all()
-    )
-    for other in others:
-        other.status = AperoStatus.ENDED
-        if other.ended_at is None or aware(other.ended_at) > now:
-            other.ended_at = now
-    return len(others)
 
 
 def is_apero_active(apero: Apero, now: Optional[datetime] = None) -> bool:
@@ -179,35 +155,17 @@ def start_scheduled_apero_orchestrated(
         raise LookupError("Utilisateur introuvable")
     # T5 : verrou utilisateur en tête, avant tout malus, puis verrou apéro (ordre users → aperos).
     db.refresh(user, with_for_update=True)
-    # D12/R8 : un apéro actif au même bar (ou un lieu libre à ≤ 500 m) bloque le
-    # démarrage ; un apéro actif d'un autre bar (ou sans bar) est clôturé au
-    # profit du bar choisi (marathon).
+    # D12 : un apéro actif au même bar (ou un lieu libre à ≤ 500 m) bloque le
+    # démarrage ; deux bars distincts coexistent, sans clôture ni délai.
     active_aperos = db.query(Apero).filter(
         Apero.squad_id == apero.squad_id, Apero.status == AperoStatus.ACTIVE
     ).all()
-    marathon_switch = False
     for active_apero in active_aperos:
-        if apero.bar_id is not None:
-            if active_apero.bar_id == apero.bar_id:
-                raise ValueError("Un apéro est déjà en cours à proximité")
-            marathon_switch = True
-            continue
         proximity_distance = calculate_geodistance(
             latitude, longitude, active_apero.latitude, active_apero.longitude
         )
         if proximity_conflict(apero.bar_id, active_apero.bar_id, proximity_distance):
             raise ValueError("Un apéro est déjà en cours à proximité")
-    # R8 : un démarrage qui clôture un apéro d'un autre bar suit le même délai
-    # anti-farming que la création immédiate. Le modèle ne mémorise que le
-    # créateur et l'heure de démarrage : on retient donc les apéros créés puis
-    # démarrés par l'utilisateur (création seule d'un programmé non comptée).
-    if marathon_switch:
-        last_launched = last_launched_apero(db, user.id)
-        if (
-            last_launched is not None
-            and aware(last_launched.started_at) > utc_now() - MARATHON_COOLDOWN
-        ):
-            raise ValueError(MARATHON_COOLDOWN_MESSAGE)
     # D2 : démarrage seulement sur place ; le malus est persisté même si le
     # démarrage est refusé (comportement historique du routeur).
     distance = calculate_geodistance(latitude, longitude, apero.latitude, apero.longitude)
@@ -231,10 +189,6 @@ def start_scheduled_apero_orchestrated(
         # T4/T7 : capture du bar lié à l'apéro, même désactivé, avant le commit unique.
         if started.bar_id is not None:
             capture_bar(db, user, started.bar_id, started.id)
-            # R8 : le démarrage dans un bar clôt l'apéro actif d'un autre bar.
-            close_marathon_aperos(
-                db, started.squad_id, started.bar_id, started.started_at or utc_now()
-            )
         db.commit()
         return started
     except Exception:

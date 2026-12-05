@@ -13,6 +13,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from core.ids import parse_positive_sql_id
 from models.apero import Apero, AperoParticipant, AperoStatus, ParticipationStatus
 from models.bardex import Bar, UserBarCapture
+from models.squad import squad_members
 from models.user import User
 from schemas.bardex import (
     BarOut,
@@ -210,52 +211,52 @@ def mark_revealed(db: Session, user_id: int, capture_id: int) -> None:
 def get_bar_stats(db: Session, bar_id: str, user_id: int) -> BardexBarStats:
     """R6 : visites et podium du bar.
 
-    Une visite est un apéro du bar où l'utilisateur a été créateur ou
-    participant JOINED, comptée une fois par apéro. Une seule requête agrégée
-    (union créateurs/participants) évite tout N+1 ; le podium garde les 3
-    premiers, triés par visites décroissantes puis par première visite.
+    S-2 : une visite est la participation JOINED d'un utilisateur à un apéro
+    du bar réellement démarré (started_at non nul, ACTIVE ou ENDED). S-1 : le
+    pseudo et l'id ne sont exposés que pour l'appelant et les membres d'une
+    squad commune ; les autres deviennent « Anonyme » sans id. Une requête
+    agrégée unique donne le classement global et les compteurs (pas de N+1).
     """
     if db.get(Bar, bar_id) is None:
         raise LookupError("Bar introuvable")
 
-    # Seuls les apéros réellement démarrés (ACTIVE/ENDED avec started_at) comptent.
-    visits_filter = (
-        Apero.bar_id == bar_id,
-        Apero.started_at.isnot(None),
-        Apero.status.in_([AperoStatus.ACTIVE, AperoStatus.ENDED]),
-    )
-    joined_participants = (
-        db.query(
-            AperoParticipant.user_id.label("user_id"),
-            Apero.id.label("apero_id"),
-            Apero.created_at.label("apero_created_at"),
+    # S-1 : identifiants visibles = appelant + membres de ses squads.
+    visible_ids = {
+        row_user_id
+        for (row_user_id,) in db.query(squad_members.c.user_id).filter(
+            squad_members.c.squad_id.in_(
+                db.query(squad_members.c.squad_id).filter(
+                    squad_members.c.user_id == user_id
+                )
+            )
         )
+    }
+    visible_ids.add(user_id)
+
+    visits_count = func.count(Apero.id).label("visits")
+    first_visit = func.min(Apero.created_at)
+    rows = (
+        db.query(AperoParticipant.user_id, User.username, visits_count)
         .join(Apero, Apero.id == AperoParticipant.apero_id)
+        .join(User, User.id == AperoParticipant.user_id)
         .filter(
-            *visits_filter,
+            Apero.bar_id == bar_id,
+            Apero.started_at.isnot(None),
+            Apero.status.in_([AperoStatus.ACTIVE, AperoStatus.ENDED]),
             AperoParticipant.status == ParticipationStatus.JOINED,
         )
-    )
-    creators = db.query(
-        Apero.creator_id.label("user_id"),
-        Apero.id.label("apero_id"),
-        Apero.created_at.label("apero_created_at"),
-    ).filter(*visits_filter)
-    visits = joined_participants.union_all(creators).subquery()
-
-    visits_count = func.count(func.distinct(visits.c.apero_id))
-    first_visit = func.min(visits.c.apero_created_at)
-    rows = (
-        db.query(visits.c.user_id, User.username, visits_count.label("visits"))
-        .join(User, User.id == visits.c.user_id)
-        .group_by(visits.c.user_id, User.username)
-        .order_by(visits_count.desc(), first_visit.asc(), visits.c.user_id.asc())
+        .group_by(AperoParticipant.user_id, User.username)
+        .order_by(visits_count.desc(), first_visit.asc(), AperoParticipant.user_id.asc())
         .all()
     )
 
     podium = [
-        BardexPodiumEntry(user_id=row_user_id, username=username, visits=visits)
-        for row_user_id, username, visits in rows[:3]
+        BardexPodiumEntry(
+            user_id=row_user_id if row_user_id in visible_ids else None,
+            username=username if row_user_id in visible_ids else "Anonyme",
+            visits=count,
+        )
+        for row_user_id, username, count in rows[:3]
     ]
     my_visits = next(
         (count for row_user_id, _username, count in rows if row_user_id == user_id),

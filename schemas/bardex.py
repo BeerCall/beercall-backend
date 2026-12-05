@@ -62,7 +62,8 @@ class BardexRevealOut(BaseModel):
 
 
 class BardexPodiumEntry(BaseModel):
-    user_id: int
+    # S-1 : nuls pour les visiteurs hors des squads communes (anonymisés).
+    user_id: Optional[int] = None
     username: str
     visits: int
 

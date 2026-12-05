@@ -29,7 +29,13 @@ def join_beer_call(
     ).first()
     if existing:
         raise ValueError("Tu as déjà répondu à cet appel de la bière !")
-    apero = db.get(Apero, apero_id)
+    # T5 : verrou apéro après celui de l'utilisateur (ordre users → aperos).
+    apero = (
+        db.query(Apero)
+        .with_for_update()
+        .filter(Apero.id == apero_id)
+        .first()
+    )
     squad = db.get(Squad, squad_id)
     if not apero or apero.squad_id != squad_id:
         raise LookupError("Apéro introuvable dans cette squad")
