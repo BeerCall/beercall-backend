@@ -1,8 +1,10 @@
-"""Identité Firebase locale et ACL RTDB à lease courte.
+"""Identité Firebase : session locale (émulateur) ou jeton custom production.
 
-Ce module est strictement local/émulateur. Il ne signe aucun token de
-production, ne charge aucun credential réel et ne touche pas au service FCM
-global (`services/notifications.py`).
+En local/test, le module remplace le snapshot ACL puis délivre un jeton non
+signé accepté par l'émulateur. En production, il signe un jeton custom avec le
+service account existant (application Admin dédiée) et n'écrit aucun ACL : les
+règles RTDB production actuelles sont ouvertes pour les messages de chat.
+Toute configuration incomplète échoue fermée (`FirebaseIdentityUnavailable`).
 """
 
 import base64
@@ -13,6 +15,7 @@ import time
 from typing import Any, Dict
 
 import firebase_admin
+from firebase_admin import auth as firebase_auth
 from firebase_admin import credentials, db as firebase_db
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -23,7 +26,9 @@ from models.user import User
 
 LOCAL_PROJECT_ID = "demo-beercall-local"
 _LOCAL_APP_NAME = "beercall-identity-local"
+_PROD_APP_NAME = "beercall-identity-prod"
 _LEASE_MS = 60_000
+_PROD_LEASE_MAX_MS = 55 * 60 * 1000
 _ALLOWED_SQL_STATES = {"local", "test"}  # E2E isolé : mode local explicite, production toujours refusée par les autres gardes.
 
 _lock = threading.Lock()
@@ -59,6 +64,46 @@ def _require_local_config() -> None:
     # Aucun credential de production ne doit être chargé dans ce mode.
     if _env("FIREBASE_CREDENTIALS_PATH") or _env("GOOGLE_APPLICATION_CREDENTIALS"):
         raise FirebaseIdentityUnavailable("Production credentials are forbidden in local mode.")
+
+
+def _local_intent() -> bool:
+    """Vrai dès qu'un marqueur local/test est présent, sans repli prod."""
+    if _env("APP_ENV").lower() in _ALLOWED_SQL_STATES:
+        return True
+    if _env("FIREBASE_LOCAL_MODE").lower() in {"1", "true", "yes"}:
+        return True
+    if _env("FIREBASE_AUTH_EMULATOR_HOST") or _env("FIREBASE_DATABASE_EMULATOR_HOST"):
+        return True
+    return _env("FIREBASE_PROJECT_ID") == LOCAL_PROJECT_ID
+
+
+def _require_prod_config() -> str:
+    """Valide la configuration production et renvoie le chemin du credential."""
+    if _local_intent():
+        raise FirebaseIdentityUnavailable("Local Firebase mode is active.")
+    url = _env("FIREBASE_DATABASE_URL")
+    if not url.startswith("https://"):
+        raise FirebaseIdentityUnavailable("Production RTDB URL is missing or invalid.")
+    path = _env("FIREBASE_CREDENTIALS_PATH") or _env("GOOGLE_APPLICATION_CREDENTIALS")
+    if not path or not os.path.isfile(path):
+        raise FirebaseIdentityUnavailable("Production Firebase credentials are absent.")
+    return path
+
+
+def _prod_app() -> Any:
+    _require_prod_config()
+    try:
+        return firebase_admin.get_app(_PROD_APP_NAME)
+    except ValueError:
+        pass
+    with _lock:
+        try:
+            return firebase_admin.get_app(_PROD_APP_NAME)
+        except ValueError:
+            return firebase_admin.initialize_app(
+                credentials.Certificate(_require_prod_config()),
+                name=_PROD_APP_NAME,
+            )
 
 
 def _identity_app() -> Any:
@@ -181,3 +226,46 @@ def issue_local_firebase_token(db: Session, user: User, sql_expires_ms: int) -> 
         "uid": uid,
         "valid_until_ms": snapshot["valid_until_ms"],
     }
+
+
+def issue_prod_firebase_token(user: User, sql_expires_ms: int) -> Dict[str, Any]:
+    """Signe un jeton custom production pour l'utilisateur SQL courant.
+
+    Aucun ACL n'est écrit : les règles production des messages de chat sont
+    ouvertes (`.read`/`.write = true`) et n'utilisent pas `acl/users`. Le jeton
+    signé porte uniquement l'uid SQL ; la lease ne dépasse ni le JWT SQL ni la
+    validité du jeton custom.
+    """
+    _require_prod_config()
+    uid = str(int(user.id))
+    now_ms = int(time.time() * 1000)
+    valid_until_ms = min(int(sql_expires_ms), now_ms + _PROD_LEASE_MAX_MS)
+    if valid_until_ms <= now_ms:
+        raise FirebaseIdentityUnavailable("SQL token is too close to expiration.")
+    try:
+        raw_token = firebase_auth.create_custom_token(uid, app=_prod_app())
+        custom_token = (
+            raw_token.decode("utf-8")
+            if isinstance(raw_token, (bytes, bytearray))
+            else str(raw_token)
+        )
+    except FirebaseIdentityUnavailable:
+        raise
+    except Exception as exc:
+        raise FirebaseIdentityUnavailable(
+            "Production Firebase token is unavailable."
+        ) from exc
+    if not custom_token:
+        raise FirebaseIdentityUnavailable("Production Firebase token is empty.")
+    return {
+        "custom_token": custom_token,
+        "uid": uid,
+        "valid_until_ms": valid_until_ms,
+    }
+
+
+def issue_firebase_token(db: Session, user: User, sql_expires_ms: int) -> Dict[str, Any]:
+    """Choisit le mode local/test ou production, sans repli silencieux."""
+    if _local_intent():
+        return issue_local_firebase_token(db, user, sql_expires_ms)
+    return issue_prod_firebase_token(user, sql_expires_ms)
