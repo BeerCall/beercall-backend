@@ -31,12 +31,12 @@ from services.apero_lifecycle import (
 logger = logging.getLogger(__name__)
 job_timing_logger = logging.getLogger("beer_job_timing")
 
-# R8 : message historique conservé pour un apéro créateur déjà actif (sans bar
-# ou au même bar) ; le délai d'une heure a son propre message.
+# Message historique (sans bar) ; R8 : messages dédiés pour le même bar et le délai d'une heure.
 APERO_ALREADY_ACTIVE_MESSAGE = (
     "Tu as déjà lancé un Beer Call il y a moins de 4 heures ! "
     "Laisse les autres profiter de celui-ci avant d'en recréer un."
 )
+SAME_BAR_ACTIVE_MESSAGE = "Tu as déjà un apéro en cours dans ce bar : rejoins-le plutôt."
 
 
 def log_job_timing(
@@ -159,7 +159,7 @@ def enqueue_beer_call_job(
             Apero.bar_id == bar_id,
         ).first()
         if same_bar_active is not None:
-            raise ValueError(APERO_ALREADY_ACTIVE_MESSAGE)
+            raise ValueError(SAME_BAR_ACTIVE_MESSAGE)
         last_created = last_created_apero(db, creator_id)
         if (
             last_created is not None
@@ -352,7 +352,7 @@ def process_claimed_job(db_factory, job_id: uuid.UUID, owner_id: str):
                     ).first()
                     if same_bar_active is not None:
                         final_status = BeerCallJobStatus.REJECTED
-                        error_message = APERO_ALREADY_ACTIVE_MESSAGE
+                        error_message = SAME_BAR_ACTIVE_MESSAGE
                     else:
                         last_created = last_created_apero(
                             db_finalize, locked_job.creator_id
