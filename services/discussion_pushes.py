@@ -19,7 +19,12 @@ from services.notifications import PushRetryableError, send_durable_push
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_PUSH_KINDS = frozenset({"photo_comment_v1", "apero_invitation_v1", "reaction_notify_v1"})
+SUPPORTED_PUSH_KINDS = frozenset({
+    "photo_comment_v1",
+    "apero_invitation_v1",
+    "reaction_notify_v1",
+    "chat_message_notify_v1",
+})
 
 
 class PushDispatchBusy(RuntimeError):
@@ -82,6 +87,8 @@ def _valid_envelope(payload: dict, event_id: object) -> Optional[dict]:
         return _valid_invitation_envelope(payload, event_id)
     if kind == "reaction_notify_v1":
         return _valid_reaction_envelope(payload, event_id)
+    if kind == "chat_message_notify_v1":
+        return _valid_chat_message_envelope(payload, event_id)
     return None
 
 
@@ -358,6 +365,128 @@ def _valid_reaction_envelope(payload: dict, event_id: object) -> Optional[dict]:
     }
 
 
+def _valid_chat_message_envelope(payload: dict, event_id: object) -> Optional[dict]:
+    """Enveloppe fermée chat_message_notify_v1 : membres sauf l'auteur."""
+    if payload.get("type") != "CHAT_MESSAGE" or payload.get("action") != "CREATE":
+        return None
+
+    recipients = payload.get("push_recipients")
+    if not isinstance(recipients, list):
+        return None
+    validated_recipients = []
+    for value in recipients:
+        parsed = _strict_positive_id(value)
+        if parsed is None:
+            return None
+        validated_recipients.append(parsed)
+    if len(set(validated_recipients)) != len(validated_recipients):
+        return None
+
+    actor_id = _strict_positive_id(payload.get("actor_id"))
+    if actor_id is None:
+        return None
+    if any(user_id == actor_id for user_id in validated_recipients):
+        return None
+    actor_username = payload.get("actor_username")
+    if not isinstance(actor_username, str) or not (1 <= len(actor_username) <= 64):
+        return None
+
+    message_id = payload.get("message_id")
+    if not isinstance(message_id, str) or not re.fullmatch(
+        r"[A-Za-z0-9_-]{1,64}", message_id
+    ):
+        return None
+    beer_call_id = payload.get("beer_call_id")
+    if beer_call_id is not None:
+        beer_call_id = _strict_positive_id(beer_call_id)
+        if beer_call_id is None:
+            return None
+
+    target_ref = payload.get("target_ref")
+    if not isinstance(target_ref, str) or not (1 <= len(target_ref) <= 160):
+        return None
+
+    completed = payload.get("push_completed", [])
+    if not isinstance(completed, list):
+        return None
+    validated_completed = []
+    for value in completed:
+        parsed = _strict_positive_id(value)
+        if parsed is None:
+            return None
+        validated_completed.append(parsed)
+    rejected = payload.get("push_rejected", {})
+    if not _valid_rejected(rejected):
+        return None
+    completed_set = set(validated_completed)
+    rejected_set = {int(key) for key in rejected}
+    recipient_set = set(validated_recipients)
+    if completed_set & rejected_set:
+        return None
+    if not completed_set <= recipient_set or not rejected_set <= recipient_set:
+        return None
+
+    not_after = _parse_utc(payload.get("push_not_after"))
+    if not_after is None:
+        return None
+    message = payload.get("push_message")
+    if not isinstance(message, dict):
+        return None
+    title = message.get("title")
+    body = message.get("body")
+    data = message.get("data")
+    if not isinstance(title, str) or not (1 <= len(title) <= 120):
+        return None
+    if not isinstance(body, str) or not (1 <= len(body) <= 200):
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    if _normalized(data.get("type")) != "chat_message":
+        return None
+    if _normalized(data.get("event_id")) != _normalized(event_id):
+        return None
+    squad_id = _strict_positive_id_str(data.get("squad_id"))
+    if squad_id is None:
+        return None
+    if _strict_positive_id_str(data.get("author_id")) != actor_id:
+        return None
+    if _normalized(data.get("message_id")) != _normalized(message_id):
+        return None
+    expected_prefix = f"global:{squad_id}:{message_id}"
+    if beer_call_id is None:
+        if "beer_call_id" in data:
+            return None
+        expected_ref = expected_prefix
+        tag = f"chat:{squad_id}"
+    else:
+        beer_ref = data.get("beer_call_id")
+        if not isinstance(beer_ref, str) or not re.fullmatch(r"bc_[1-9][0-9]*", beer_ref):
+            return None
+        if beer_ref != f"bc_{beer_call_id}":
+            return None
+        expected_ref = f"bc:{squad_id}:{beer_call_id}:{message_id}"
+        tag = f"chat:{squad_id}:bc_{beer_call_id}"
+    if target_ref != expected_ref:
+        return None
+
+    return {
+        "kind": "chat_message_notify_v1",
+        "recipients": validated_recipients,
+        "completed": validated_completed,
+        "rejected": dict(rejected),
+        "not_after": not_after,
+        "title": title,
+        "body": body,
+        "data": data,
+        "squad_id": squad_id,
+        "beer_call_id": beer_call_id,
+        "message_id": message_id,
+        "actor_id": actor_id,
+        "tag": tag,
+    }
+
+
 def _mark_all_rejected(db, event: RealtimeEvent, payload: dict, recipients: list,
                        completed: list, rejected: dict, reason: str) -> bool:
     delivered = {_normalized(value) for value in completed}
@@ -561,6 +690,14 @@ def dispatch_discussion_pushes(event_id: object, consumer: str = "unknown",
                         apero_ctx = db.get(Apero, apero_id_ref)
                         if apero_ctx is None or apero_ctx.squad_id != event.squad_id:
                             return _exit(False, "context_mismatch")
+                elif kind == "chat_message_notify_v1":
+                    # Contexte serveur : le message appartient bien à l'événement.
+                    if envelope["squad_id"] != event.squad_id:
+                        return _exit(False, "context_mismatch")
+                    if envelope["beer_call_id"] is not None:
+                        apero_ctx = db.get(Apero, envelope["beer_call_id"])
+                        if apero_ctx is None or apero_ctx.squad_id != event.squad_id:
+                            return _exit(False, "context_mismatch")
                 elif kind == "photo_comment_v1":
                     comment = db.get(ProofPhotoComment, envelope["comment_id"])
                     if comment is None:
@@ -664,7 +801,7 @@ def dispatch_discussion_pushes(event_id: object, consumer: str = "unknown",
                     db.commit()
                     continue
 
-                if kind in {"photo_comment_v1", "reaction_notify_v1"}:
+                if kind in {"photo_comment_v1", "reaction_notify_v1", "chat_message_notify_v1"}:
                     squad = db.query(Squad).filter(Squad.id == event.squad_id).first()
                     if squad is None:
                         result = _mark_all_rejected(db, event, payload, recipients, completed, rejected, "recipient_missing")
@@ -693,13 +830,26 @@ def dispatch_discussion_pushes(event_id: object, consumer: str = "unknown",
                     continue
 
                 try:
-                    outcome = send_durable_push(
-                        push_token,
-                        str(event.id),
-                        title=envelope["title"],
-                        body=envelope["body"],
-                        data=envelope["data"],
-                    )
+                    if kind == "chat_message_notify_v1":
+                        # Tag par conversation : le message suivant remplace la
+                        # notification affichée au lieu de s'empiler.
+                        outcome = send_durable_push(
+                            push_token,
+                            str(event.id),
+                            title=envelope["title"],
+                            body=envelope["body"],
+                            data=envelope["data"],
+                            tag=envelope["tag"],
+                            renotify=True,
+                        )
+                    else:
+                        outcome = send_durable_push(
+                            push_token,
+                            str(event.id),
+                            title=envelope["title"],
+                            body=envelope["body"],
+                            data=envelope["data"],
+                        )
                 except PushRetryableError as exc:
                     logger.warning(
                         "Push pending for event %s recipient %s (%s); continuing",

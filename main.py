@@ -20,6 +20,7 @@ from api.v1.users import router as user_router
 from api.v1.games import router as games_router
 from api.v1.invitations import router as invitations_router
 from api.v1.reactions import router as reactions_router
+from api.v1.chat_messages import router as chat_messages_router
 from db.database import Base
 from db.database import engine, SessionLocal
 from models import gamification
@@ -130,6 +131,7 @@ app.add_middleware(
 app.include_router(squad_router, prefix="/api/squads", tags=["Squads"])
 app.include_router(invitations_router, prefix="/api/squads", tags=["Invitations"])
 app.include_router(reactions_router, prefix="/api/squads", tags=["Reactions"])
+app.include_router(chat_messages_router, prefix="/api/squads", tags=["Chat"])
 app.include_router(games_router, prefix="/api/aperos", tags=["Games"])
 app.include_router(user_router, prefix="/api/auth", tags=["Authentication"])
 app.include_router(health_router, prefix="/api/health", tags=["Health"])

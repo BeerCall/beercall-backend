@@ -22,6 +22,7 @@ import models.avatar_render_job # noqa
 import models.photo_comment # noqa
 import models.apero_invitation # noqa
 import models.reaction_ledger # noqa
+import models.chat_message_notification # noqa
 config = context.config
 
 # ==========================================
