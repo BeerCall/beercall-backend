@@ -185,16 +185,29 @@ def start_scheduled_apero_orchestrated(
     active_aperos = db.query(Apero).filter(
         Apero.squad_id == apero.squad_id, Apero.status == AperoStatus.ACTIVE
     ).all()
+    marathon_switch = False
     for active_apero in active_aperos:
         if apero.bar_id is not None:
             if active_apero.bar_id == apero.bar_id:
                 raise ValueError("Un apéro est déjà en cours à proximité")
+            marathon_switch = True
             continue
         proximity_distance = calculate_geodistance(
             latitude, longitude, active_apero.latitude, active_apero.longitude
         )
         if proximity_conflict(apero.bar_id, active_apero.bar_id, proximity_distance):
             raise ValueError("Un apéro est déjà en cours à proximité")
+    # R8 : un démarrage qui clôture un apéro d'un autre bar suit le même délai
+    # anti-farming que la création immédiate. Le modèle ne mémorise que le
+    # créateur et l'heure de démarrage : on retient donc les apéros créés puis
+    # démarrés par l'utilisateur (création seule d'un programmé non comptée).
+    if marathon_switch:
+        last_launched = last_launched_apero(db, user.id)
+        if (
+            last_launched is not None
+            and aware(last_launched.started_at) > utc_now() - MARATHON_COOLDOWN
+        ):
+            raise ValueError(MARATHON_COOLDOWN_MESSAGE)
     # D2 : démarrage seulement sur place ; le malus est persisté même si le
     # démarrage est refusé (comportement historique du routeur).
     distance = calculate_geodistance(latitude, longitude, apero.latitude, apero.longitude)

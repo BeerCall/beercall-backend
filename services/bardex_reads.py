@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
 from core.ids import parse_positive_sql_id
-from models.apero import Apero, AperoParticipant, ParticipationStatus
+from models.apero import Apero, AperoParticipant, AperoStatus, ParticipationStatus
 from models.bardex import Bar, UserBarCapture
 from models.user import User
 from schemas.bardex import (
@@ -218,6 +218,12 @@ def get_bar_stats(db: Session, bar_id: str, user_id: int) -> BardexBarStats:
     if db.get(Bar, bar_id) is None:
         raise LookupError("Bar introuvable")
 
+    # Seuls les apéros réellement démarrés (ACTIVE/ENDED avec started_at) comptent.
+    visits_filter = (
+        Apero.bar_id == bar_id,
+        Apero.started_at.isnot(None),
+        Apero.status.in_([AperoStatus.ACTIVE, AperoStatus.ENDED]),
+    )
     joined_participants = (
         db.query(
             AperoParticipant.user_id.label("user_id"),
@@ -226,7 +232,7 @@ def get_bar_stats(db: Session, bar_id: str, user_id: int) -> BardexBarStats:
         )
         .join(Apero, Apero.id == AperoParticipant.apero_id)
         .filter(
-            Apero.bar_id == bar_id,
+            *visits_filter,
             AperoParticipant.status == ParticipationStatus.JOINED,
         )
     )
@@ -234,7 +240,7 @@ def get_bar_stats(db: Session, bar_id: str, user_id: int) -> BardexBarStats:
         Apero.creator_id.label("user_id"),
         Apero.id.label("apero_id"),
         Apero.created_at.label("apero_created_at"),
-    ).filter(Apero.bar_id == bar_id)
+    ).filter(*visits_filter)
     visits = joined_participants.union_all(creators).subquery()
 
     visits_count = func.count(func.distinct(visits.c.apero_id))
