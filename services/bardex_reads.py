@@ -11,14 +11,17 @@ from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
 from core.ids import parse_positive_sql_id
+from models.apero import Apero, AperoParticipant, ParticipationStatus
 from models.bardex import Bar, UserBarCapture
 from models.user import User
 from schemas.bardex import (
     BarOut,
+    BardexBarStats,
     BardexCardOut,
     BardexCityOut,
     BardexCityProgress,
     BardexCollectionOut,
+    BardexPodiumEntry,
     BardexRevealOut,
 )
 
@@ -202,3 +205,59 @@ def mark_revealed(db: Session, user_id: int, capture_id: int) -> None:
     if capture.revealed_at is None:
         capture.revealed_at = datetime.now(timezone.utc)
         db.commit()
+
+
+def get_bar_stats(db: Session, bar_id: str, user_id: int) -> BardexBarStats:
+    """R6 : visites et podium du bar.
+
+    Une visite est un apéro du bar où l'utilisateur a été créateur ou
+    participant JOINED, comptée une fois par apéro. Une seule requête agrégée
+    (union créateurs/participants) évite tout N+1 ; le podium garde les 3
+    premiers, triés par visites décroissantes puis par première visite.
+    """
+    if db.get(Bar, bar_id) is None:
+        raise LookupError("Bar introuvable")
+
+    joined_participants = (
+        db.query(
+            AperoParticipant.user_id.label("user_id"),
+            Apero.id.label("apero_id"),
+            Apero.created_at.label("apero_created_at"),
+        )
+        .join(Apero, Apero.id == AperoParticipant.apero_id)
+        .filter(
+            Apero.bar_id == bar_id,
+            AperoParticipant.status == ParticipationStatus.JOINED,
+        )
+    )
+    creators = db.query(
+        Apero.creator_id.label("user_id"),
+        Apero.id.label("apero_id"),
+        Apero.created_at.label("apero_created_at"),
+    ).filter(Apero.bar_id == bar_id)
+    visits = joined_participants.union_all(creators).subquery()
+
+    visits_count = func.count(func.distinct(visits.c.apero_id))
+    first_visit = func.min(visits.c.apero_created_at)
+    rows = (
+        db.query(visits.c.user_id, User.username, visits_count.label("visits"))
+        .join(User, User.id == visits.c.user_id)
+        .group_by(visits.c.user_id, User.username)
+        .order_by(visits_count.desc(), first_visit.asc(), visits.c.user_id.asc())
+        .all()
+    )
+
+    podium = [
+        BardexPodiumEntry(user_id=row_user_id, username=username, visits=visits)
+        for row_user_id, username, visits in rows[:3]
+    ]
+    my_visits = next(
+        (count for row_user_id, _username, count in rows if row_user_id == user_id),
+        0,
+    )
+    return BardexBarStats(
+        bar_id=bar_id,
+        my_visits=my_visits,
+        total_visitors=len(rows),
+        podium=podium,
+    )

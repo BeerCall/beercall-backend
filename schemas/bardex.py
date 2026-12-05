@@ -59,3 +59,17 @@ class BardexRevealOut(BaseModel):
     captured_at: datetime
     reward_pills_awarded: int
     bar: BarOut
+
+
+class BardexPodiumEntry(BaseModel):
+    user_id: int
+    username: str
+    visits: int
+
+
+class BardexBarStats(BaseModel):
+    bar_id: str
+    my_visits: int
+    total_visitors: int
+    podium: List[BardexPodiumEntry]
+

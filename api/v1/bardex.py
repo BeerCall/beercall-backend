@@ -15,11 +15,13 @@ from db.database import get_db
 from models.user import User
 from schemas.bardex import (
     BarOut,
+    BardexBarStats,
     BardexCityOut,
     BardexCollectionOut,
     BardexRevealOut,
 )
 from services.bardex_reads import (
+    get_bar_stats,
     get_collection,
     list_bars,
     list_cities,
@@ -46,6 +48,18 @@ def read_cities(
     current_user: User = Depends(get_current_user),
 ):
     return list_cities(db)
+
+
+@router.get("/bars/{bar_id}/stats", response_model=BardexBarStats)
+def read_bar_stats(
+    bar_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        return get_bar_stats(db, bar_id, current_user.id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
 
 
 @router.get("/users/{user_ref}/collection", response_model=BardexCollectionOut)
