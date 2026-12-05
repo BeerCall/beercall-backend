@@ -36,7 +36,7 @@ from services.gamification import check_and_award_ghost_badges
 from services.notifications import send_push_notifications
 from services.firebase_identity import (
     FirebaseIdentityUnavailable,
-    issue_local_firebase_token,
+    issue_firebase_token,
 )
 from services.profile_reads import (
     get_profile_aggregates,
@@ -180,11 +180,13 @@ def create_firebase_identity_token(
         db: Session = Depends(get_db),
         current_user: User = Depends(get_current_user),
 ):
-    """Délivre une identité Firebase locale et remplace l'ACL de l'utilisateur.
+    """Délivre une identité Firebase locale ou un jeton custom production.
 
     Le JWT SQL courant est la seule source d'identité ; aucun uid client n'est
-    accepté. Hors mode local/émulateur, la route échoue fermée (503) : aucune
-    signature ni credential de production n'est utilisé ici.
+    accepté. En local/test, le snapshot ACL est remplacé puis un jeton émulateur
+    est délivré. En production, le service account existant signe un jeton
+    custom (uid = id SQL) sans écrire d'ACL. Toute configuration incomplète
+    échoue fermée (503).
     """
     authorization = request.headers.get("Authorization", "")
     if not authorization.lower().startswith("bearer "):
@@ -202,11 +204,11 @@ def create_firebase_identity_token(
         raise HTTPException(status_code=401, detail="Jeton SQL expiré.")
 
     try:
-        return issue_local_firebase_token(db, current_user, expires_ms)
+        return issue_firebase_token(db, current_user, expires_ms)
     except LookupError:
         raise HTTPException(status_code=404, detail="Utilisateur introuvable.")
     except FirebaseIdentityUnavailable:
-        raise HTTPException(status_code=503, detail="Chat Firebase local indisponible.")
+        raise HTTPException(status_code=503, detail="Chat Firebase indisponible.")
 
 
 @router.get("/me", response_model=UserProfileResponse)
