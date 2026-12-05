@@ -169,7 +169,7 @@ def notify_scheduled_apero(tokens: List[str], squad_id: int, apero_id: int, loca
     send_push_notifications(
         tokens, 
         "🚨 ALERTE SOIF : TRAQUENARD PROGRAMMÉ !", 
-        f"Échauffe ton foie ! Un apéro est prévu à {location}. T'as intérêt à être là, on accepte plus l'excuse d'aqua-poney !", 
+        f"Échauffe ton foie ! L'apéro « {location} » est programmé. T'as intérêt à être là, on accepte plus l'excuse d'aqua-poney !", 
         {"type": "scheduled_apero", "squad_id": squad_id, "apero_id": apero_id, "scheduled_for": scheduled_for}
     )
 
@@ -178,6 +178,6 @@ def notify_started_scheduled_apero(tokens: List[str], squad_id: int, apero_id: i
     send_push_notifications(
         tokens, 
         "🍻 C'EST PARTI MON KIKI !", 
-        f"Le premier verre est déjà servi à {location}. Ramène ton cul avant qu'on finisse le fût !", 
+        f"Le premier verre est déjà servi pour « {location} ». Ramène ton cul avant qu'on finisse le fût !", 
         {"type": "scheduled_apero_started", "squad_id": squad_id, "apero_id": apero_id}
     )

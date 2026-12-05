@@ -75,14 +75,15 @@ def _job_matches_request(
 ) -> bool:
     """Compare la requête au job existant pour une même clé d'idempotence.
 
-    Avec un bar, seuls ``(squad_id, bar_id)`` comptent : le job stocke les
-    coordonnées du bar alors que la requête porte le GPS de l'utilisateur.
+    Avec un bar, seuls ``(squad_id, bar_id, location_name)`` comptent : le job
+    stocke les coordonnées du bar alors que la requête porte le GPS de
+    l'utilisateur, mais le nom de l'apéro est conservé tel que fourni.
     Sans bar, la comparaison historique (lieu et coordonnées) s'applique.
     """
     if job.squad_id != squad_id:
         return False
     if bar_id is not None:
-        return job.bar_id == bar_id
+        return job.bar_id == bar_id and job.location_name == location_name
     return (
         job.bar_id is None
         and job.latitude == latitude
@@ -126,8 +127,9 @@ def enqueue_beer_call_job(
     if bar_id is not None:
         bar = get_active_bar(db, bar_id)
         assert_within_bar(bar, latitude, longitude)
-        # T1 : le serveur impose les coordonnées et le nom du bar, position GPS non persistée.
-        latitude, longitude, location_name = bar.latitude, bar.longitude, bar.name
+        # T1 : seules les coordonnées du bar sont imposées ; location_name reste
+        # le nom de l'apéro fourni par l'utilisateur.
+        latitude, longitude = bar.latitude, bar.longitude
 
     # 3. Valider métier (Apéro actif, distance)
     now = datetime.now(timezone.utc)

@@ -210,7 +210,7 @@ async def create_beer_call(
         file: UploadFile = File(...),
         latitude: float = Form(...),
         longitude: float = Form(...),
-        location_name: str | None = Form(None),
+        location_name: str = Form(...),
         bar_id: str | None = Form(None),
         db: Session = Depends(get_db),
         current_user: User = Depends(get_current_user)
@@ -223,9 +223,10 @@ async def create_beer_call(
     if current_user not in squad.members:
         raise HTTPException(status_code=403, detail="Tu ne fais pas partie de cette Squad")
 
-    # Un bar Bardex ou un lieu libre nommé est requis.
-    if not bar_id and not (location_name and location_name.strip()):
-        raise HTTPException(status_code=422, detail="Indique un bar ou un nom de lieu")
+    # Le nom de l'apéro est toujours requis et non vide ; le bar est facultatif.
+    if not location_name.strip():
+        raise HTTPException(status_code=422, detail="Indique un nom d'apéro")
+    location_name = location_name.strip()
 
     # 2. Validation fichier basique
     file_bytes = await file.read()
