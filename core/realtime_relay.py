@@ -9,6 +9,7 @@ from core.websocket import manager
 from db.database import DATABASE_URL, SessionLocal
 from models.realtime_event import RealtimeEvent
 from models.squad import Squad
+from services.discussion_pushes import PushDispatchBusy, dispatch_discussion_pushes
 from services.notifications import PushRetryableError, send_durable_push
 
 logger = logging.getLogger(__name__)
@@ -16,6 +17,8 @@ logger = logging.getLogger(__name__)
 MAX_QUARANTINE_REGISTRY = 4096
 QUARANTINE_FAILURE_THRESHOLD = 5
 QUARANTINE_DURATION_SECONDS = 300.0
+RECONCILE_BATCH_SIZE = 10
+RECONCILE_INTERVAL_SECONDS = 5.0
 
 
 class QuarantineRegistry:
@@ -205,6 +208,29 @@ def fetch_events_to_dispatch(excluded_ids: Optional[List[object]] = None) -> lis
         db.close()
 
 
+def fetch_events_by_ids(event_ids: list) -> list[dict]:
+    """Fetch a bounded batch of still-undispatched events by id."""
+    if not event_ids:
+        return []
+    db = SessionLocal()
+    try:
+        events = (
+            db.query(RealtimeEvent)
+            .filter(RealtimeEvent.id.in_(event_ids), RealtimeEvent.dispatched_at.is_(None))
+            .order_by(RealtimeEvent.created_at.asc())
+            .all()
+        )
+        return [
+            {"id": e.id, "squad_id": e.squad_id, "payload": e.payload}
+            for e in events
+        ]
+    except Exception as e:
+        logger.error(f"Error fetching events by id: {e}")
+        return []
+    finally:
+        db.close()
+
+
 def mark_events_dispatched(event_ids: list) -> bool:
     """Mark events as dispatched. Returns True if commit succeeded, False on error."""
     if not event_ids:
@@ -295,6 +321,7 @@ async def realtime_relay_loop(
         quarantine = QuarantineRegistry()
 
     last_purge_time = get_clock()
+    reconcile_next_at: Dict[object, float] = {}
 
     try:
         while not stop_event.is_set():
@@ -311,19 +338,73 @@ async def realtime_relay_loop(
                 for e in events:
                     event_id = e["id"]
                     try:
-                        payload = e["payload"]
+                        payload = e["payload"] or {}
                         public_payload = {
                             key: value
                             for key, value in payload.items()
                             if not key.startswith("push_")
                         }
-                        await manager.broadcast_to_squad(e["squad_id"], public_payload)
+                        event_type = payload.get("type")
+                        action = payload.get("action")
+                        has_push_kind = "push_kind" in payload
+                        push_kind = payload.get("push_kind")
                         all_terminal = True
-                        if (
-                            payload.get("type") == "REFRESH_SQUAD"
-                            and payload.get("action") == "CREATE"
-                        ):
+
+                        if has_push_kind:
+                            # A private kind always wins over every legacy fallback.
+                            if push_kind == "photo_comment_v1":
+                                if event_type == "PHOTO_COMMENT" and action == "CREATE":
+                                    await manager.broadcast_to_squad(e["squad_id"], public_payload)
+                                    try:
+                                        all_terminal = await asyncio.to_thread(
+                                            dispatch_discussion_pushes, event_id, consumer="api"
+                                        )
+                                    except PushDispatchBusy:
+                                        # Contention is neutral: keep pending, no penalty.
+                                        continue
+                                else:
+                                    all_terminal = False
+                            elif push_kind == "apero_invitation_v1":
+                                if event_type == "APERO_INVITATION" and action == "CREATE":
+                                    # Invitations never broadcast; T05 owns the handler.
+                                    try:
+                                        all_terminal = await asyncio.to_thread(
+                                            dispatch_discussion_pushes, event_id, consumer="api"
+                                        )
+                                    except PushDispatchBusy:
+                                        # Contention is neutral: keep pending, no penalty.
+                                        continue
+                                else:
+                                    all_terminal = False
+                            elif push_kind == "reaction_notify_v1":
+                                if event_type == "REACTION" and action == "CREATE":
+                                    # Réaction : jamais diffusée, notification privée.
+                                    try:
+                                        all_terminal = await asyncio.to_thread(
+                                            dispatch_discussion_pushes, event_id, consumer="api"
+                                        )
+                                    except PushDispatchBusy:
+                                        # Contention is neutral: keep pending, no penalty.
+                                        continue
+                                else:
+                                    all_terminal = False
+                            else:
+                                # Unknown, empty or mistyped private kind: pending,
+                                # no broadcast and no acknowledgement.
+                                all_terminal = False
+                        elif event_type == "APERO_INVITATION":
+                            # Invitations never broadcast, with or without a kind;
+                            # no handler exists before T05, so stay pending.
+                            all_terminal = False
+                        elif event_type == "PHOTO_COMMENT":
+                            # Historical PHOTO_COMMENT: WebSocket only, no push replay.
+                            await manager.broadcast_to_squad(e["squad_id"], public_payload)
+                        elif event_type == "REFRESH_SQUAD" and action == "CREATE":
+                            await manager.broadcast_to_squad(e["squad_id"], public_payload)
                             all_terminal = await asyncio.to_thread(dispatch_pushes, event_id)
+                        else:
+                            await manager.broadcast_to_squad(e["squad_id"], public_payload)
+
                         if not all_terminal:
                             # Some recipients are still pending: keep the event
                             # undispatched and retry only those, with backoff.
@@ -339,6 +420,94 @@ async def realtime_relay_loop(
                     except Exception:
                         logger.exception("Delivery failed for event %s; retained for retry", event_id)
                         quarantine.record_failure(event_id, get_clock())
+
+                # 1b. Bounded reconciliation of quarantined private events.
+                # Another consumer may settle the last recipient without ever
+                # acknowledging; the send path still excludes the event while it
+                # is quarantined. This probe re-validates under the same lock and
+                # acknowledges only an already-terminal event: it never sends a
+                # push, never mutates the payload and never lowers the send
+                # backoff. Probe budget is bounded and spaced per event.
+                if quarantined_ids and not stop_event.is_set():
+                    # Fresh monotonic clock: the normal batch above may be long.
+                    probe_now = get_clock()
+                    eligible = [
+                        event_id
+                        for event_id in quarantined_ids
+                        if reconcile_next_at.get(event_id, 0.0) <= probe_now
+                    ][:RECONCILE_BATCH_SIZE]
+                    if eligible:
+                        reconcile_events = await asyncio.to_thread(fetch_events_by_ids, eligible)
+                        found_ids = {reconcile_event["id"] for reconcile_event in reconcile_events}
+                        # Space selected ids whose row is gone or already
+                        # acknowledged so a stale head cannot monopolise every
+                        # selection and starve later events.
+                        for missing_id in eligible:
+                            if missing_id not in found_ids:
+                                reconcile_next_at[missing_id] = get_clock() + RECONCILE_INTERVAL_SECONDS
+                        for reconcile_event in reconcile_events:
+                            reconcile_id = reconcile_event["id"]
+                            reconcile_next_at[reconcile_id] = get_clock() + RECONCILE_INTERVAL_SECONDS
+                            reconcile_payload = reconcile_event["payload"] or {}
+                            try:
+                                settled = await asyncio.to_thread(
+                                    dispatch_discussion_pushes,
+                                    reconcile_id,
+                                    "api-reconcile",
+                                    True,
+                                )
+                            except PushDispatchBusy:
+                                # Contention stays neutral: no ack, no failure.
+                                continue
+                            except Exception:
+                                logger.exception(
+                                    "Reconciliation failed for event %s; kept quarantined",
+                                    reconcile_id,
+                                )
+                                continue
+                            if not settled:
+                                continue
+                            reconcile_kind = reconcile_payload.get("push_kind")
+                            if reconcile_kind == "photo_comment_v1":
+                                # Same public broadcast as the normal path, before
+                                # acknowledgement; a broadcast failure never acks.
+                                if (
+                                    reconcile_payload.get("type") != "PHOTO_COMMENT"
+                                    or reconcile_payload.get("action") != "CREATE"
+                                ):
+                                    continue
+                                public_payload = {
+                                    key: value
+                                    for key, value in reconcile_payload.items()
+                                    if not key.startswith("push_")
+                                }
+                                try:
+                                    await manager.broadcast_to_squad(
+                                        reconcile_event["squad_id"], public_payload
+                                    )
+                                except Exception:
+                                    logger.warning(
+                                        "Reconciliation broadcast failed for event %s; kept quarantined",
+                                        reconcile_id,
+                                    )
+                                    continue
+                            elif reconcile_kind != "apero_invitation_v1":
+                                # Invitations never broadcast; any other kind is
+                                # never acknowledged by this probe.
+                                continue
+                            marked = await asyncio.to_thread(
+                                mark_events_dispatched, [reconcile_id]
+                            )
+                            if marked:
+                                quarantine.record_success(reconcile_id)
+                                reconcile_next_at.pop(reconcile_id, None)
+                    # Keep the probe map bounded by the quarantine registry.
+                    active_ids = set(quarantined_ids)
+                    reconcile_next_at = {
+                        key: value
+                        for key, value in reconcile_next_at.items()
+                        if key in active_ids
+                    }
 
                 # 2. Monotonic purge every 60 seconds
                 now_mono = get_clock()

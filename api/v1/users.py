@@ -1,6 +1,7 @@
 from typing import List, Optional
+import time
 
-from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks
+from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks, Request
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.orm import Session
 
@@ -33,6 +34,10 @@ from services.avatar_sprites import avatar_sprites_for, schedule_avatar_render
 from services.user_location import update_last_location
 from services.gamification import check_and_award_ghost_badges
 from services.notifications import send_push_notifications
+from services.firebase_identity import (
+    FirebaseIdentityUnavailable,
+    issue_local_firebase_token,
+)
 from services.profile_reads import (
     get_profile_aggregates,
     get_guest_profile_aggregates,
@@ -167,6 +172,41 @@ def refresh_token(
         "refresh_token": new_refresh_token,
         "token_type": "bearer"
     }
+
+
+@router.post("/firebase-token")
+def create_firebase_identity_token(
+        request: Request,
+        db: Session = Depends(get_db),
+        current_user: User = Depends(get_current_user),
+):
+    """Délivre une identité Firebase locale et remplace l'ACL de l'utilisateur.
+
+    Le JWT SQL courant est la seule source d'identité ; aucun uid client n'est
+    accepté. Hors mode local/émulateur, la route échoue fermée (503) : aucune
+    signature ni credential de production n'est utilisé ici.
+    """
+    authorization = request.headers.get("Authorization", "")
+    if not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Jeton SQL manquant.")
+    sql_token = authorization.split(" ", 1)[1].strip()
+
+    try:
+        claims = jwt.decode(sql_token, SECRET_KEY, algorithms=[ALGORITHM])
+        expires_at = float(claims["exp"])
+        expires_ms = int(expires_at * 1000)
+    except (JWTError, KeyError, TypeError, ValueError):
+        raise HTTPException(status_code=401, detail="Jeton SQL invalide.")
+
+    if expires_ms <= int(time.time() * 1000) + 1000:
+        raise HTTPException(status_code=401, detail="Jeton SQL expiré.")
+
+    try:
+        return issue_local_firebase_token(db, current_user, expires_ms)
+    except LookupError:
+        raise HTTPException(status_code=404, detail="Utilisateur introuvable.")
+    except FirebaseIdentityUnavailable:
+        raise HTTPException(status_code=503, detail="Chat Firebase local indisponible.")
 
 
 @router.get("/me", response_model=UserProfileResponse)
