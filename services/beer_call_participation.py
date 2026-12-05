@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from models.apero import Apero, AperoParticipant, AperoStatus, ParticipationStatus
 from models.squad import Squad
 from models.user import User
+from services.bardex_capture import capture_bar
 from services.gamification import apply_beer_call_join_rewards, award_badge, handle_ia_fraud
 from services.photo_validation import calculate_geodistance
 
@@ -21,6 +22,8 @@ def join_beer_call(
     latitude: float, longitude: float, file_bytes: bytes,
     detector: Callable[[bytes], bool],
 ) -> int:
+    # T5 : verrou utilisateur en tête, avant tout malus, puis contrôle de l'apéro.
+    db.refresh(user, with_for_update=True)
     existing = db.query(AperoParticipant).filter(
         AperoParticipant.apero_id == apero_id, AperoParticipant.user_id == user.id,
     ).first()
@@ -53,6 +56,9 @@ def join_beer_call(
             apero_id=apero_id, user_id=user.id,
             status=ParticipationStatus.JOINED, photo_path=file_path,
         ))
+        # T4/T7 : capture du bar de l'apéro, même désactivé, avant le commit.
+        if apero.bar_id is not None:
+            capture_bar(db, user, apero.bar_id, apero.id)
         db.commit()
         return total_gained
     except Exception as exc:

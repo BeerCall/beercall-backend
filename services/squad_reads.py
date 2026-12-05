@@ -100,6 +100,7 @@ def get_squad_details_summary(
             "creator_name": apero.creator.username,
             "creator_id": apero.creator_id,
             "location_name": apero.location_name or "Lieu inconnu",
+            "bar_id": apero.bar_id,
             "longitude": apero.longitude,
             "latitude": apero.latitude,
             "status": apero.status,

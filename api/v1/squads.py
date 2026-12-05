@@ -211,6 +211,7 @@ def process_beer_call_creation(
 
 
 from services.beer_call_jobs import enqueue_beer_call_job, InvalidIdempotencyKey, IdempotencyConflict
+from services.bardex_capture import BarNotFound, BarOutOfRange
 
 @router.post("/{squad_id}/beer-calls/")
 async def create_beer_call(
@@ -219,7 +220,8 @@ async def create_beer_call(
         file: UploadFile = File(...),
         latitude: float = Form(...),
         longitude: float = Form(...),
-        location_name: str = Form(...),
+        location_name: str | None = Form(None),
+        bar_id: str | None = Form(None),
         db: Session = Depends(get_db),
         current_user: User = Depends(get_current_user)
 ):
@@ -230,6 +232,10 @@ async def create_beer_call(
 
     if current_user not in squad.members:
         raise HTTPException(status_code=403, detail="Tu ne fais pas partie de cette Squad")
+
+    # Un bar Bardex ou un lieu libre nommé est requis.
+    if not bar_id and not (location_name and location_name.strip()):
+        raise HTTPException(status_code=422, detail="Indique un bar ou un nom de lieu")
 
     # 2. Validation fichier basique
     file_bytes = await file.read()
@@ -249,7 +255,18 @@ async def create_beer_call(
             longitude=longitude,
             location_name=location_name,
             file_bytes=file_bytes,
-            file_extension=file_extension
+            file_extension=file_extension,
+            bar_id=bar_id,
+        )
+    except BarNotFound as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except BarOutOfRange as e:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Tu es à {int(e.distance)} m de {e.bar_name} : approche-toi à moins de 500 m "
+                "pour lancer l'appel ici."
+            ),
         )
     except InvalidIdempotencyKey as e:
         raise HTTPException(status_code=422, detail=str(e))

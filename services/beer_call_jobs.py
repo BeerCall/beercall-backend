@@ -15,6 +15,7 @@ from models.user import User
 from datetime import datetime, timezone, timedelta
 from services.photo_validation import calculate_geodistance, is_drink_detected
 from services.gamification import handle_ia_fraud, apply_beer_call_creation_rewards
+from services.bardex_capture import assert_within_bar, capture_bar, get_active_bar
 
 logger = logging.getLogger(__name__)
 job_timing_logger = logging.getLogger("beer_job_timing")
@@ -58,6 +59,33 @@ class InvalidIdempotencyKey(ValueError):
 class IdempotencyConflict(ValueError):
     """An existing key identifies a different request."""
 
+
+def _job_matches_request(
+    job: BeerCallJob,
+    squad_id: int,
+    bar_id: Optional[str],
+    latitude: float,
+    longitude: float,
+    location_name: Optional[str],
+) -> bool:
+    """Compare la requête au job existant pour une même clé d'idempotence.
+
+    Avec un bar, seuls ``(squad_id, bar_id)`` comptent : le job stocke les
+    coordonnées du bar alors que la requête porte le GPS de l'utilisateur.
+    Sans bar, la comparaison historique (lieu et coordonnées) s'applique.
+    """
+    if job.squad_id != squad_id:
+        return False
+    if bar_id is not None:
+        return job.bar_id == bar_id
+    return (
+        job.bar_id is None
+        and job.latitude == latitude
+        and job.longitude == longitude
+        and job.location_name == location_name
+    )
+
+
 def enqueue_beer_call_job(
     db: Session,
     creator_id: int,
@@ -65,10 +93,13 @@ def enqueue_beer_call_job(
     idempotency_key: str,
     latitude: float,
     longitude: float,
-    location_name: str,
+    location_name: Optional[str],
     file_bytes: bytes,
-    file_extension: str
+    file_extension: str,
+    bar_id: Optional[str] = None,
 ) -> dict:
+    # Un bar vide (formulaire « Autre lieu ») équivaut à aucun bar.
+    bar_id = bar_id or None
     # 0. Valider le format de l'Idempotency-Key
     try:
         idempotency_key = str(uuid.UUID(idempotency_key))
@@ -82,14 +113,18 @@ def enqueue_beer_call_job(
     ).first()
 
     if existing_job:
-        if (existing_job.squad_id != squad_id or 
-            existing_job.latitude != latitude or
-            existing_job.longitude != longitude or
-            existing_job.location_name != location_name):
+        if not _job_matches_request(existing_job, squad_id, bar_id, latitude, longitude, location_name):
             raise IdempotencyConflict("Idempotency key déjà utilisée pour une requête différente.")
         return {"status": "processing", "job_id": str(existing_job.id), "job_status": existing_job.status.value}
 
-    # 2. Valider métier (Apéro actif, distance)
+    # 2. Bar actif puis zone de capture (sans malus), avant les règles existantes
+    if bar_id is not None:
+        bar = get_active_bar(db, bar_id)
+        assert_within_bar(bar, latitude, longitude)
+        # T1 : le serveur impose les coordonnées et le nom du bar, position GPS non persistée.
+        latitude, longitude, location_name = bar.latitude, bar.longitude, bar.name
+
+    # 3. Valider métier (Apéro actif, distance)
     now = datetime.now(timezone.utc)
     user_active_apero = db.query(Apero).filter(
         Apero.creator_id == creator_id,
@@ -111,10 +146,16 @@ def enqueue_beer_call_job(
             latitude, longitude,
             existing_apero.latitude, existing_apero.longitude
         )
-        if distance <= 500:
+        # D12 : deux bars distincts ne sont jamais en conflit ; un lieu libre
+        # (ou un seul bar) garde la règle des 500 m.
+        if bar_id is not None and existing_apero.bar_id is not None:
+            conflict = existing_apero.bar_id == bar_id
+        else:
+            conflict = distance <= 500
+        if conflict:
             raise ValueError(f"Un Beer Call est déjà en cours tout près ({int(distance)}m) ! Rejoins-le plutôt.")
 
-    # 3. Créer le job en base de données
+    # 4. Créer le job en base de données
     job_id = uuid.uuid4()
     new_job = BeerCallJob(
         id=job_id,
@@ -124,7 +165,8 @@ def enqueue_beer_call_job(
         status=BeerCallJobStatus.UPLOADING,
         latitude=latitude,
         longitude=longitude,
-        location_name=location_name
+        location_name=location_name,
+        bar_id=bar_id,
     )
 
     try:
@@ -138,15 +180,12 @@ def enqueue_beer_call_job(
             BeerCallJob.idempotency_key == idempotency_key
         ).first()
         if existing_job:
-            if (existing_job.squad_id != squad_id or 
-                existing_job.latitude != latitude or
-                existing_job.longitude != longitude or
-                existing_job.location_name != location_name):
+            if not _job_matches_request(existing_job, squad_id, bar_id, latitude, longitude, location_name):
                 raise IdempotencyConflict("Idempotency key déjà utilisée pour une requête différente.")
             return {"status": "processing", "job_id": str(existing_job.id), "job_status": existing_job.status.value}
         raise RuntimeError("Conflit lors de la création du job.")
 
-    # 4. Écrire le fichier
+    # 5. Écrire le fichier
     os.makedirs("uploads/jobs", exist_ok=True)
     tmp_path = f"uploads/jobs/{job_id}.tmp"
     input_path = f"uploads/jobs/{job_id}.input"
@@ -163,7 +202,7 @@ def enqueue_beer_call_job(
             os.remove(tmp_path)
         raise RuntimeError("Erreur système lors de l'upload du fichier.")
 
-    # 5. Marquer pending
+    # 6. Marquer pending
     new_job.status = BeerCallJobStatus.PENDING
     db.commit()
 
@@ -283,7 +322,13 @@ def process_claimed_job(db_factory, job_id: uuid.UUID, owner_id: str):
                         locked_job.latitude, locked_job.longitude,
                         existing_apero.latitude, existing_apero.longitude
                     )
-                    if distance <= 500:
+                    # D12 : même règle qu'à l'enqueue (bar identique = conflit,
+                    # deux bars distincts coexistent, lieu libre = 500 m).
+                    if locked_job.bar_id is not None and existing_apero.bar_id is not None:
+                        conflict = existing_apero.bar_id == locked_job.bar_id
+                    else:
+                        conflict = distance <= 500
+                    if conflict:
                         final_status = BeerCallJobStatus.REJECTED
                         error_message = f"Un Beer Call est déjà en cours tout près ({int(distance)}m) ! Rejoins-le plutôt."
             
@@ -304,7 +349,8 @@ def process_claimed_job(db_factory, job_id: uuid.UUID, owner_id: str):
                     status=AperoStatus.ACTIVE,
                     started_at=now,
                     ended_at=now + timedelta(hours=4),
-                    source_job_id=locked_job.id
+                    source_job_id=locked_job.id,
+                    bar_id=locked_job.bar_id,
                 )
                 db_finalize.add(new_apero)
                 db_finalize.flush()
@@ -319,6 +365,10 @@ def process_claimed_job(db_factory, job_id: uuid.UUID, owner_id: str):
                 
                 user = db_finalize.query(User).filter(User.id == locked_job.creator_id).first()
                 apply_beer_call_creation_rewards(user, locked_job.squad_id, locked_job.location_name, db_finalize)
+
+                # T4 : capture dans la même transaction que la création, avant le commit.
+                if locked_job.bar_id is not None:
+                    capture_bar(db_finalize, user, locked_job.bar_id, new_apero.id)
 
                 locked_job.status = BeerCallJobStatus.SUCCEEDED
                 

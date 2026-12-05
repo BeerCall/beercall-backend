@@ -10,6 +10,7 @@ from models.apero import Apero, AperoStatus, AperoParticipant, ParticipationStat
 from models.squad import Squad
 from models.user import User
 from schemas.apero import ScheduledAperoCreate
+from services.bardex_capture import capture_bar, get_active_bar
 from services.photo_validation import calculate_geodistance
 from services.gamification import apply_apero_start_rewards, handle_ia_fraud
 
@@ -64,6 +65,12 @@ def schedule_apero(db: Session, user: User, squad_id: int, data: ScheduledAperoC
     scheduled_for = data.scheduled_for.astimezone(timezone.utc)
     if scheduled_for <= utc_now():
         raise ValueError("La date doit être dans le futur")
+    bar_id = data.bar_id or None
+    latitude, longitude, location_name = data.latitude, data.longitude, data.location_name
+    if bar_id is not None:
+        bar = get_active_bar(db, bar_id)
+        # T1 : coordonnées et nom du bar imposés ; la création reste possible à distance.
+        latitude, longitude, location_name = bar.latitude, bar.longitude, bar.name
     existing_aperos = db.query(Apero).filter(
         Apero.squad_id == squad_id,
         Apero.status.in_([AperoStatus.SCHEDULED, AperoStatus.ACTIVE]),
@@ -72,12 +79,19 @@ def schedule_apero(db: Session, user: User, squad_id: int, data: ScheduledAperoC
         existing_time = existing.scheduled_for if existing.status == AperoStatus.SCHEDULED else (existing.started_at or existing.created_at)
         if existing_time is not None:
             time_diff = abs((scheduled_for - aware(existing_time)).total_seconds())
-            if time_diff < 4 * 3600 and calculate_geodistance(data.latitude, data.longitude, existing.latitude, existing.longitude) <= 500:
-                status = "programmé" if existing.status == AperoStatus.SCHEDULED else "en cours"
-                raise ValueError(f"Un apéro est déjà {status} à cet endroit dans ce créneau horaire")
+            if time_diff < 4 * 3600:
+                # D12 : même bar = conflit, deux bars distincts coexistent,
+                # un lieu libre garde la règle des 500 m.
+                if bar_id is not None and existing.bar_id is not None:
+                    conflict = existing.bar_id == bar_id
+                else:
+                    conflict = calculate_geodistance(latitude, longitude, existing.latitude, existing.longitude) <= 500
+                if conflict:
+                    status = "programmé" if existing.status == AperoStatus.SCHEDULED else "en cours"
+                    raise ValueError(f"Un apéro est déjà {status} à cet endroit dans ce créneau horaire")
     apero = Apero(
-        squad_id=squad_id, creator_id=user.id, location_name=data.location_name,
-        latitude=data.latitude, longitude=data.longitude,
+        squad_id=squad_id, creator_id=user.id, location_name=location_name,
+        latitude=latitude, longitude=longitude, bar_id=bar_id,
         status=AperoStatus.SCHEDULED, scheduled_for=scheduled_for,
     )
     db.add(apero)
@@ -119,6 +133,8 @@ def start_scheduled_apero_orchestrated(
     user = db.get(User, user_id)
     if user is None:
         raise LookupError("Utilisateur introuvable")
+    # T5 : verrou utilisateur en tête, avant tout malus, puis verrou apéro (ordre users → aperos).
+    db.refresh(user, with_for_update=True)
     if not detector(file_bytes):
         handle_ia_fraud(user, db)
         db.commit()
@@ -132,6 +148,9 @@ def start_scheduled_apero_orchestrated(
         if started is None:
             raise AperoStartConflict("Cet apéro a déjà été démarré")
         apply_apero_start_rewards(user, started, db)
+        # T4/T7 : capture du bar lié à l'apéro, même désactivé, avant le commit unique.
+        if started.bar_id is not None:
+            capture_bar(db, user, started.bar_id, started.id)
         db.commit()
         return started
     except Exception:

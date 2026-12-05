@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import List, Optional, Dict, Any
 from uuid import UUID
 
-from pydantic import BaseModel, Field, validator
+from pydantic import BaseModel, Field, model_validator, validator
 from schemas.avatar_sprites import AvatarSprites
 
 
@@ -11,19 +11,24 @@ class AperoDecline(BaseModel):
 
 
 class ScheduledAperoCreate(BaseModel):
-    location_name: str = Field(min_length=1)
-    latitude: float
-    longitude: float
+    bar_id: Optional[str] = None
+    location_name: Optional[str] = None
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
     scheduled_for: datetime
 
     @validator("latitude")
     def valid_latitude(cls, value):
+        if value is None:
+            return value
         if not -90 <= value <= 90:
             raise ValueError("latitude doit être comprise entre -90 et 90")
         return value
 
     @validator("longitude")
     def valid_longitude(cls, value):
+        if value is None:
+            return value
         if not -180 <= value <= 180:
             raise ValueError("longitude doit être comprise entre -180 et 180")
         return value
@@ -34,11 +39,26 @@ class ScheduledAperoCreate(BaseModel):
             raise ValueError("scheduled_for doit inclure un fuseau horaire")
         return value
 
+    @model_validator(mode="after")
+    def check_location(self):
+        """XOR : soit un bar Bardex, soit un lieu libre complet."""
+        if self.bar_id:
+            return self
+        if (
+            self.location_name
+            and self.location_name.strip()
+            and self.latitude is not None
+            and self.longitude is not None
+        ):
+            return self
+        raise ValueError("Indique un bar ou un lieu complet (nom, latitude et longitude)")
+
 
 class AperoLifecycleResponse(BaseModel):
     id: int
     status: str
     location_name: Optional[str] = None
+    bar_id: Optional[str] = None
     latitude: float
     longitude: float
     creator_id: int

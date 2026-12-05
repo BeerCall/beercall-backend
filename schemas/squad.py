@@ -28,6 +28,7 @@ class BeerCallItem(BaseModel):
     creator_name: str
     creator_id: int
     location_name: str
+    bar_id: Optional[str] = None
     longitude: float
     latitude: float
     status: AperoStatus
