@@ -31,6 +31,7 @@ class Apero(Base):
     ended_at = Column(DateTime(timezone=True), nullable=True)
     daily_check_processed_at = Column(DateTime(timezone=True), nullable=True, index=True)
     source_job_id = Column(UUID(as_uuid=True), ForeignKey("beer_call_jobs.id", ondelete="SET NULL"), unique=True, nullable=True)
+    bar_id = Column(String(96), ForeignKey("bars.id", ondelete="RESTRICT"), nullable=True, index=True)
 
     creator = relationship("User", backref="aperos_created")
     squad = relationship("Squad", backref="aperos")

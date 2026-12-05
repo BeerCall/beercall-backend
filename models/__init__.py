@@ -11,3 +11,4 @@ import models.photo_comment
 import models.apero_invitation
 import models.reaction_ledger
 import models.chat_message_notification
+import models.bardex

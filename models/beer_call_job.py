@@ -27,6 +27,7 @@ class BeerCallJob(Base):
     latitude = Column(Float, nullable=False)
     longitude = Column(Float, nullable=False)
     location_name = Column(String, nullable=True)
+    bar_id = Column(String(96), ForeignKey("bars.id", ondelete="RESTRICT"), nullable=True)
     
     # Used for lease worker locking
     owner_id = Column(String(36), nullable=True)
