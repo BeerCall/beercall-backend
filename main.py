@@ -21,11 +21,14 @@ from api.v1.games import router as games_router
 from api.v1.invitations import router as invitations_router
 from api.v1.reactions import router as reactions_router
 from api.v1.chat_messages import router as chat_messages_router
+from api.v1.bardex import router as bardex_router
 from db.database import Base
 from db.database import engine, SessionLocal
 from models import gamification
 from services.avatar_catalog import CatalogError, build_catalog
 from services.avatar_catalog_sync import sync_catalog
+from services.bardex_catalog import DEFAULT_DATA_DIR as BARDEX_DATA_DIR
+from services.bardex_catalog import sync_catalog as sync_bardex_catalog
 
 from api.v1.health import router as health_router
 
@@ -51,6 +54,15 @@ async def lifespan(app: FastAPI):
     except CatalogError as error:
         db.rollback()
         logger.error("catalogue indisponible au démarrage : %s", error)
+
+    try:
+        for report in sync_bardex_catalog(
+            db, sorted(BARDEX_DATA_DIR.glob("*.json"))
+        ):
+            logger.info("catalogue Bardex synchronisé : %s", report)
+    except Exception as error:  # catalogue non critique : le serveur démarre quand même
+        db.rollback()
+        logger.error("catalogue Bardex indisponible au démarrage : %s", error)
 
     BADGES = [
         # --- LES CLASSIQUES (Présence) ---
@@ -135,6 +147,7 @@ app.include_router(chat_messages_router, prefix="/api/squads", tags=["Chat"])
 app.include_router(games_router, prefix="/api/aperos", tags=["Games"])
 app.include_router(user_router, prefix="/api/auth", tags=["Authentication"])
 app.include_router(health_router, prefix="/api/health", tags=["Health"])
+app.include_router(bardex_router, prefix="/api/bardex", tags=["Bardex"])
 
 # S'assurer que le dossier existe pour éviter un crash au démarrage
 os.makedirs("uploads/aperos", exist_ok=True)
