@@ -104,7 +104,7 @@ def enqueue_beer_call_job(
     file_extension: str,
     bar_id: Optional[str] = None,
 ) -> dict:
-    # Un bar vide (formulaire « Autre lieu ») équivaut à aucun bar.
+    # Un bar vide équivaut à aucun bar (apéro sur coordonnées libres).
     bar_id = bar_id or None
     # 0. Valider le format de l'Idempotency-Key
     try:

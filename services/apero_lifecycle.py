@@ -62,15 +62,15 @@ def schedule_apero(db: Session, user: User, squad_id: int, data: ScheduledAperoC
     if scheduled_for <= utc_now():
         raise ValueError("La date doit être dans le futur")
     bar_id = data.bar_id or None
-    location_name = data.location_name.strip()
+    # Le schéma garantit un nom déjà nettoyé et non vide.
+    location_name = data.location_name
     if bar_id is not None:
         bar = get_active_bar(db, bar_id)
         # T1 : seules les coordonnées du bar sont imposées (lat/lng ignorés) ;
         # location_name reste le nom de l'apéro, la création restant possible à distance.
         latitude, longitude = bar.latitude, bar.longitude
     else:
-        if data.latitude is None or data.longitude is None:
-            raise ValueError("Indique un bar ou des coordonnées (latitude et longitude)")
+        # Le model_validator du schéma garantit des coordonnées si bar_id est absent.
         latitude, longitude = data.latitude, data.longitude
     existing_aperos = db.query(Apero).filter(
         Apero.squad_id == squad_id,
