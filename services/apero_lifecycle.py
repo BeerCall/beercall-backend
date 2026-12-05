@@ -53,10 +53,6 @@ def get_apero_for_squad(db: Session, squad_id: int, apero_id: int) -> Apero:
     return apero
 
 
-def validate_distance(apero: Apero, latitude: float, longitude: float) -> float:
-    return calculate_geodistance(latitude, longitude, apero.latitude, apero.longitude)
-
-
 def schedule_apero(db: Session, user: User, squad_id: int, data: ScheduledAperoCreate) -> Apero:
     try:
         get_squad_member(db, squad_id, user.id)
