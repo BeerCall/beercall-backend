@@ -25,7 +25,7 @@ from services.apero_lifecycle import (
     MARATHON_COOLDOWN,
     MARATHON_COOLDOWN_MESSAGE,
     aware,
-    last_created_apero,
+    last_launched_at,
 )
 
 logger = logging.getLogger(__name__)
@@ -160,11 +160,8 @@ def enqueue_beer_call_job(
         ).first()
         if same_bar_active is not None:
             raise ValueError(SAME_BAR_ACTIVE_MESSAGE)
-        last_created = last_created_apero(db, creator_id)
-        if (
-            last_created is not None
-            and aware(last_created.created_at) > now - MARATHON_COOLDOWN
-        ):
+        last_launch = last_launched_at(db, creator_id)
+        if last_launch is not None and aware(last_launch) > now - MARATHON_COOLDOWN:
             raise ValueError(MARATHON_COOLDOWN_MESSAGE)
     else:
         # Sans bar : limite « 1 appel / créateur / 4 h » strictement inchangée.
@@ -354,13 +351,8 @@ def process_claimed_job(db_factory, job_id: uuid.UUID, owner_id: str):
                         final_status = BeerCallJobStatus.REJECTED
                         error_message = SAME_BAR_ACTIVE_MESSAGE
                     else:
-                        last_created = last_created_apero(
-                            db_finalize, locked_job.creator_id
-                        )
-                        if (
-                            last_created is not None
-                            and aware(last_created.created_at) > now - MARATHON_COOLDOWN
-                        ):
+                        last_launch = last_launched_at(db_finalize, locked_job.creator_id)
+                        if last_launch is not None and aware(last_launch) > now - MARATHON_COOLDOWN:
                             final_status = BeerCallJobStatus.REJECTED
                             error_message = MARATHON_COOLDOWN_MESSAGE
                 else:

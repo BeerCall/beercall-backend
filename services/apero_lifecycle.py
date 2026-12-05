@@ -4,6 +4,7 @@ from typing import Callable, Optional
 import os
 import uuid
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from models.apero import Apero, AperoStatus, AperoParticipant, ParticipationStatus
@@ -34,17 +35,16 @@ def aware(value: Optional[datetime]) -> Optional[datetime]:
     return value
 
 
-def last_created_apero(db: Session, creator_id: int) -> Optional[Apero]:
-    """Dernier apéro créé par ce créateur, tout bar et toute squad.
+def last_launched_at(db: Session, creator_id: int) -> Optional[datetime]:
+    """Date du dernier apéro réellement lancé par ce créateur (tout bar, toute squad).
 
-    Sert au délai anti-farming d'une heure entre deux lancements avec bar : un
-    apéro programmé non encore démarré compte comme création.
+    Sert au délai anti-farming d'une heure entre deux lancements avec bar ; un
+    apéro seulement programmé ou annulé sans démarrage ne compte pas.
     """
     return (
-        db.query(Apero)
-        .filter(Apero.creator_id == creator_id)
-        .order_by(Apero.created_at.desc(), Apero.id.desc())
-        .first()
+        db.query(func.max(Apero.started_at))
+        .filter(Apero.creator_id == creator_id, Apero.started_at.isnot(None))
+        .scalar()
     )
 
 
