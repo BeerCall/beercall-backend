@@ -97,7 +97,8 @@ def send_durable_push(
         # must not block the explicitly configured qualification transport.
         try:
             sink_outcome = send_push_to_sink(
-                token, event_id, effective_title, effective_body, payload_data
+                token, event_id, effective_title, effective_body, payload_data,
+                tag=tag, renotify=renotify,
             )
         except SinkTransportError as exc:
             raise PushRetryableError(

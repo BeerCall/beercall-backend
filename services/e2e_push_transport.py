@@ -151,8 +151,14 @@ def send_push(
     title: str,
     body: str,
     data: dict,
+    tag: str | None = None,
+    renotify: bool = False,
 ) -> SinkOutcome:
-    """POST one durable message to the isolated sink and map its response."""
+    """POST one durable message to the isolated sink and map its response.
+
+    The optional Web Push presentation is captured only when a tag is supplied;
+    older kinds keep the exact historical five-field payload.
+    """
     if not SINK_ENABLED:
         raise SinkTransportError("not_enabled")
     if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
@@ -160,6 +166,11 @@ def send_push(
         raise SinkTransportError("e2e_token_refused")
     if not isinstance(data, dict):
         raise SinkTransportError("invalid_message")
+    if tag is not None:
+        if not isinstance(tag, str) or not (1 <= len(tag) <= 200):
+            raise SinkTransportError("invalid_message")
+        if not isinstance(renotify, bool):
+            raise SinkTransportError("invalid_message")
 
     payload = {
         "token": token,
@@ -168,6 +179,9 @@ def send_push(
         "body": str(body),
         "data": {str(key): str(value) for key, value in (data or {}).items()},
     }
+    if tag is not None:
+        payload["tag"] = tag
+        payload["renotify"] = renotify
     try:
         encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     except (TypeError, ValueError):
