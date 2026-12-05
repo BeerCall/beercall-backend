@@ -388,6 +388,18 @@ async def realtime_relay_loop(
                                         continue
                                 else:
                                     all_terminal = False
+                            elif push_kind == "chat_message_notify_v1":
+                                if event_type == "CHAT_MESSAGE" and action == "CREATE":
+                                    # Message de chat : notification privée, jamais diffusée.
+                                    try:
+                                        all_terminal = await asyncio.to_thread(
+                                            dispatch_discussion_pushes, event_id, consumer="api"
+                                        )
+                                    except PushDispatchBusy:
+                                        # Contention is neutral: keep pending, no penalty.
+                                        continue
+                                else:
+                                    all_terminal = False
                             else:
                                 # Unknown, empty or mistyped private kind: pending,
                                 # no broadcast and no acknowledgement.
@@ -491,9 +503,12 @@ async def realtime_relay_loop(
                                         reconcile_id,
                                     )
                                     continue
-                            elif reconcile_kind != "apero_invitation_v1":
-                                # Invitations never broadcast; any other kind is
-                                # never acknowledged by this probe.
+                            elif reconcile_kind not in {
+                                "apero_invitation_v1",
+                                "chat_message_notify_v1",
+                            }:
+                                # Invitations et messages de chat ne diffusent rien ;
+                                # tout autre kind n'est jamais acquitté par ce probe.
                                 continue
                             marked = await asyncio.to_thread(
                                 mark_events_dispatched, [reconcile_id]

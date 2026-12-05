@@ -67,14 +67,18 @@ def send_durable_push(
     title: Optional[str] = None,
     body: Optional[str] = None,
     data: Optional[dict] = None,
+    tag: Optional[str] = None,
+    renotify: bool = False,
 ) -> PushOutcome:
     """Send one durable push and classify the Firebase result per recipient.
 
     Defaults reproduce the historical CREATE message exactly. New messages may
     provide a title, body and data; all data values are serialized as strings and
-    the event_id is preserved. Raises PushRetryableError for errors that may
-    resolve later. Permanent request rejections are returned as
-    PushOutcome(rejected) without touching the stored token.
+    the event_id is preserved. `tag` and `renotify` control the Web Push
+    presentation only (default: event id, no renotify). Raises
+    PushRetryableError for errors that may resolve later. Permanent request
+    rejections are returned as PushOutcome(rejected) without touching the stored
+    token.
 
     When the isolated E2E sink is configured at startup, the same durable
     message is sent to that sink first; the Firebase path stays unchanged when
@@ -109,8 +113,8 @@ def send_durable_push(
     if is_new_message:
         webpush = messaging.WebpushConfig(
             notification=messaging.WebpushNotification(
-                tag=str(event_id),
-                renotify=False,
+                tag=tag if tag is not None else str(event_id),
+                renotify=renotify,
             )
         )
     try:
