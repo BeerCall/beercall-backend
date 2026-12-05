@@ -44,6 +44,16 @@ def _strict_positive_id(value: object) -> Optional[int]:
     return None
 
 
+_DECIMAL_ID_RE = re.compile(r"[1-9][0-9]{0,18}")
+
+
+def _strict_positive_id_str(value: object) -> Optional[int]:
+    """Identifiant positif encodé en chaîne décimale canonique (données FCM)."""
+    if isinstance(value, str) and _DECIMAL_ID_RE.fullmatch(value):
+        return int(value)
+    return None
+
+
 def _normalized(value: object) -> str:
     return str(value)
 
@@ -315,20 +325,18 @@ def _valid_reaction_envelope(payload: dict, event_id: object) -> Optional[dict]:
         return None
     if _normalized(data.get("reaction_id")) != _normalized(reaction):
         return None
-    data_actor = data.get("actor_id")
-    if isinstance(data_actor, str) and data_actor.isdigit():
-        data_actor = int(data_actor)
-    if _strict_positive_id(data_actor) != actor_id:
+    # Les valeurs de `data` sont des chaînes (contrainte FCM) : identifiants
+    # décimaux canoniques uniquement.
+    if _strict_positive_id_str(data.get("actor_id")) != actor_id:
         return None
-    squad_ref = data.get("squad_id")
-    if not isinstance(squad_ref, str) or not squad_ref.isdigit():
+    if _strict_positive_id_str(data.get("squad_id")) is None:
         return None
     if target_kind == "chat_message":
         message_id = data.get("message_id")
         if not isinstance(message_id, str) or not (1 <= len(message_id) <= 64):
             return None
     else:
-        if _strict_positive_id(data.get("participant_id")) is None:
+        if _strict_positive_id_str(data.get("participant_id")) is None:
             return None
     beer_ref = data.get("beer_call_id")
     if beer_ref is not None:
