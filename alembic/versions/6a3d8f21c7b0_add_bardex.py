@@ -55,9 +55,7 @@ def upgrade() -> None:
             'longitude >= -180 AND longitude <= 180', name='ck_bars_longitude'
         ),
         sa.PrimaryKeyConstraint('id'),
-        sa.UniqueConstraint('city', 'dex_num', name='uq_bars_city_dex_num'),
     )
-    op.create_index(op.f('ix_bars_id'), 'bars', ['id'], unique=False)
     op.create_index('ix_bars_city_active', 'bars', ['city', 'active'], unique=False)
 
     op.add_column(
@@ -103,7 +101,6 @@ def upgrade() -> None:
         sa.UniqueConstraint('user_id', 'bar_id', name='uq_user_bar_capture'),
     )
     op.create_index(op.f('ix_user_bar_captures_id'), 'user_bar_captures', ['id'], unique=False)
-    op.create_index(op.f('ix_user_bar_captures_user_id'), 'user_bar_captures', ['user_id'], unique=False)
     op.create_index(op.f('ix_user_bar_captures_apero_id'), 'user_bar_captures', ['apero_id'], unique=False)
     op.create_index(
         'ix_user_bar_captures_pending',
@@ -118,7 +115,6 @@ def downgrade() -> None:
     """Retire les tables Bardex et les colonnes bar_id (perte des captures)."""
     op.drop_index('ix_user_bar_captures_pending', table_name='user_bar_captures')
     op.drop_index(op.f('ix_user_bar_captures_apero_id'), table_name='user_bar_captures')
-    op.drop_index(op.f('ix_user_bar_captures_user_id'), table_name='user_bar_captures')
     op.drop_index(op.f('ix_user_bar_captures_id'), table_name='user_bar_captures')
     op.drop_table('user_bar_captures')
 
@@ -134,5 +130,4 @@ def downgrade() -> None:
     op.drop_column('aperos', 'bar_id')
 
     op.drop_index('ix_bars_city_active', table_name='bars')
-    op.drop_index(op.f('ix_bars_id'), table_name='bars')
     op.drop_table('bars')

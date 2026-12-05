@@ -55,14 +55,8 @@ async def lifespan(app: FastAPI):
         db.rollback()
         logger.error("catalogue indisponible au démarrage : %s", error)
 
-    try:
-        for report in sync_bardex_catalog(
-            db, sorted(BARDEX_DATA_DIR.glob("*.json"))
-        ):
-            logger.info("catalogue Bardex synchronisé : %s", report)
-    except Exception as error:  # catalogue non critique : le serveur démarre quand même
-        db.rollback()
-        logger.error("catalogue Bardex indisponible au démarrage : %s", error)
+    for report in sync_bardex_catalog(db, sorted(BARDEX_DATA_DIR.glob("*.json"))):
+        logger.info("catalogue Bardex synchronisé : %s", report)
 
     BADGES = [
         # --- LES CLASSIQUES (Présence) ---

@@ -55,7 +55,7 @@ def _bar_record(bar: dict[str, Any], city: str) -> dict[str, Any]:
                 "dégradé invalide",
             ),
             (
-                isinstance(bar.get("rewardPills"), int)
+                type(bar.get("rewardPills")) is int
                 and bar["rewardPills"] >= 0,
                 "rewardPills invalide",
             ),
@@ -111,6 +111,9 @@ def read_catalog(path: str | Path) -> CityCatalog:
     ids = [record["id"] for record in records]
     if len(ids) != len(set(ids)):
         raise CatalogFileError(f"{path}: identifiants dupliqués")
+    dex_nums = [record["dex_num"] for record in records]
+    if len(dex_nums) != len(set(dex_nums)):
+        raise CatalogFileError(f"{path}: numéros de dex dupliqués")
     return CityCatalog(payload["city"], records)
 
 
@@ -162,12 +165,10 @@ def _apply_catalog(
             report["created"] += 1
             if not dry_run:
                 db.add(Bar(**values, active=True))
-        elif not row.active:
-            report["reactivated"] += 1
-            if not dry_run:
-                _assign(row, values)
-        elif any(getattr(row, key) != value for key, value in values.items()):
-            report["updated"] += 1
+        elif not row.active or any(
+            getattr(row, key) != value for key, value in values.items()
+        ):
+            report["reactivated" if not row.active else "updated"] += 1
             if not dry_run:
                 _assign(row, values)
         else:

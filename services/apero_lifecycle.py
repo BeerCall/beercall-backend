@@ -10,7 +10,7 @@ from models.apero import Apero, AperoStatus, AperoParticipant, ParticipationStat
 from models.squad import Squad
 from models.user import User
 from schemas.apero import ScheduledAperoCreate
-from services.bardex_capture import capture_bar, get_active_bar
+from services.bardex_capture import capture_bar, get_active_bar, proximity_conflict
 from services.photo_validation import calculate_geodistance
 from services.gamification import apply_apero_start_rewards, handle_ia_fraud
 
@@ -82,11 +82,10 @@ def schedule_apero(db: Session, user: User, squad_id: int, data: ScheduledAperoC
             if time_diff < 4 * 3600:
                 # D12 : même bar = conflit, deux bars distincts coexistent,
                 # un lieu libre garde la règle des 500 m.
-                if bar_id is not None and existing.bar_id is not None:
-                    conflict = existing.bar_id == bar_id
-                else:
-                    conflict = calculate_geodistance(latitude, longitude, existing.latitude, existing.longitude) <= 500
-                if conflict:
+                distance = calculate_geodistance(
+                    latitude, longitude, existing.latitude, existing.longitude
+                )
+                if proximity_conflict(bar_id, existing.bar_id, distance):
                     status = "programmé" if existing.status == AperoStatus.SCHEDULED else "en cours"
                     raise ValueError(f"Un apéro est déjà {status} à cet endroit dans ce créneau horaire")
     apero = Apero(
@@ -127,14 +126,32 @@ class AperoStartConflict(ValueError):
 
 
 def start_scheduled_apero_orchestrated(
-    db: Session, apero: Apero, user_id: int, file_bytes: bytes,
-    detector: Callable[[bytes], bool], file_extension: str,
+    db: Session, apero: Apero, user_id: int, latitude: float, longitude: float,
+    file_bytes: bytes, detector: Callable[[bytes], bool], file_extension: str,
 ) -> Apero:
     user = db.get(User, user_id)
     if user is None:
         raise LookupError("Utilisateur introuvable")
     # T5 : verrou utilisateur en tête, avant tout malus, puis verrou apéro (ordre users → aperos).
     db.refresh(user, with_for_update=True)
+    # D12 : un apéro actif à proximité (même bar, ou ≤ 500 m pour un lieu libre)
+    # bloque le démarrage.
+    active_aperos = db.query(Apero).filter(
+        Apero.squad_id == apero.squad_id, Apero.status == AperoStatus.ACTIVE
+    ).all()
+    for active_apero in active_aperos:
+        proximity_distance = calculate_geodistance(
+            latitude, longitude, active_apero.latitude, active_apero.longitude
+        )
+        if proximity_conflict(apero.bar_id, active_apero.bar_id, proximity_distance):
+            raise ValueError("Un apéro est déjà en cours à proximité")
+    # D2 : démarrage seulement sur place ; le malus est persisté même si le
+    # démarrage est refusé (comportement historique du routeur).
+    distance = calculate_geodistance(latitude, longitude, apero.latitude, apero.longitude)
+    if distance > MAX_START_DISTANCE_METERS:
+        handle_ia_fraud(user, db)
+        db.commit()
+        raise PermissionError(f"Tu es à {int(distance)}m, approche-toi à moins de 500m")
     if not detector(file_bytes):
         handle_ia_fraud(user, db)
         db.commit()

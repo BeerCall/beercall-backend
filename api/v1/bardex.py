@@ -5,7 +5,6 @@ Le préfixe est posé au montage par B2 dans `main.py` :
     from api.v1.bardex import router as bardex_router
     app.include_router(bardex_router, prefix="/api/bardex", tags=["Bardex"])
 """
-import re
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -26,34 +25,10 @@ from services.bardex_reads import (
     list_cities,
     list_pending_reveals,
     mark_revealed,
+    resolve_user,
 )
 
 router = APIRouter()
-
-# Même borne que les routeurs existants : identifiants SQL `Integer` PostgreSQL.
-_POSITIVE_SQL_ID = re.compile(r"[1-9][0-9]*")
-MAX_SQL_INTEGER = 2_147_483_647
-
-
-def _parse_positive_sql_id(raw: str, detail: str) -> int:
-    if len(raw) > 10 or _POSITIVE_SQL_ID.fullmatch(raw) is None:
-        raise HTTPException(status_code=422, detail=detail)
-    number = int(raw)
-    if number > MAX_SQL_INTEGER:
-        raise HTTPException(status_code=422, detail=detail)
-    return number
-
-
-def _resolve_user(db: Session, user_ref: str, current_user: User) -> User:
-    """`me`, `<int>` ou `u_<int>` ; 422 invalide, 404 introuvable."""
-    if user_ref == "me":
-        return current_user
-    raw = user_ref[2:] if user_ref.startswith("u_") else user_ref
-    user_id = _parse_positive_sql_id(raw, "Identifiant utilisateur invalide.")
-    user = db.query(User).filter(User.id == user_id).first()
-    if user is None:
-        raise HTTPException(status_code=404, detail="Utilisateur introuvable.")
-    return user
 
 
 @router.get("/bars", response_model=List[BarOut])
@@ -80,7 +55,13 @@ def read_collection(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    return get_collection(db, _resolve_user(db, user_ref, current_user), city)
+    try:
+        user = resolve_user(db, user_ref, current_user)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    return get_collection(db, user, city, exact_dates=user.id == current_user.id)
 
 
 @router.get("/me/pending-reveals", response_model=List[BardexRevealOut])

@@ -15,7 +15,12 @@ from models.user import User
 from datetime import datetime, timezone, timedelta
 from services.photo_validation import calculate_geodistance, is_drink_detected
 from services.gamification import handle_ia_fraud, apply_beer_call_creation_rewards
-from services.bardex_capture import assert_within_bar, capture_bar, get_active_bar
+from services.bardex_capture import (
+    assert_within_bar,
+    capture_bar,
+    get_active_bar,
+    proximity_conflict,
+)
 
 logger = logging.getLogger(__name__)
 job_timing_logger = logging.getLogger("beer_job_timing")
@@ -148,11 +153,7 @@ def enqueue_beer_call_job(
         )
         # D12 : deux bars distincts ne sont jamais en conflit ; un lieu libre
         # (ou un seul bar) garde la règle des 500 m.
-        if bar_id is not None and existing_apero.bar_id is not None:
-            conflict = existing_apero.bar_id == bar_id
-        else:
-            conflict = distance <= 500
-        if conflict:
+        if proximity_conflict(bar_id, existing_apero.bar_id, distance):
             raise ValueError(f"Un Beer Call est déjà en cours tout près ({int(distance)}m) ! Rejoins-le plutôt.")
 
     # 4. Créer le job en base de données
@@ -324,11 +325,9 @@ def process_claimed_job(db_factory, job_id: uuid.UUID, owner_id: str):
                     )
                     # D12 : même règle qu'à l'enqueue (bar identique = conflit,
                     # deux bars distincts coexistent, lieu libre = 500 m).
-                    if locked_job.bar_id is not None and existing_apero.bar_id is not None:
-                        conflict = existing_apero.bar_id == locked_job.bar_id
-                    else:
-                        conflict = distance <= 500
-                    if conflict:
+                    if proximity_conflict(
+                        locked_job.bar_id, existing_apero.bar_id, distance
+                    ):
                         final_status = BeerCallJobStatus.REJECTED
                         error_message = f"Un Beer Call est déjà en cours tout près ({int(distance)}m) ! Rejoins-le plutôt."
             

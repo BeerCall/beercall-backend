@@ -10,6 +10,7 @@ from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
+from core.ids import parse_positive_sql_id
 from models.bardex import Bar, UserBarCapture
 from models.user import User
 from schemas.bardex import (
@@ -20,6 +21,20 @@ from schemas.bardex import (
     BardexCollectionOut,
     BardexRevealOut,
 )
+
+
+def resolve_user(db: Session, user_ref: str, current_user: User) -> User:
+    """`me`, `<int>` ou `u_<int>` ; ValueError invalide, LookupError introuvable."""
+    if user_ref == "me":
+        return current_user
+    raw = user_ref[2:] if user_ref.startswith("u_") else user_ref
+    user_id = parse_positive_sql_id(raw)
+    if user_id is None:
+        raise ValueError("Identifiant utilisateur invalide.")
+    user = db.query(User).filter(User.id == user_id).first()
+    if user is None:
+        raise LookupError("Utilisateur introuvable.")
+    return user
 
 
 def _gradient(raw: str) -> List[str]:
@@ -101,10 +116,23 @@ def _city_progress(
     ]
 
 
+def _capture_date(value: Optional[datetime]) -> Optional[datetime]:
+    """Réduit une date de capture à minuit UTC (collection d'autrui, RGPD)."""
+    if value is None:
+        return None
+    if value.tzinfo is not None:
+        value = value.astimezone(timezone.utc)
+    return value.replace(hour=0, minute=0, second=0, microsecond=0)
+
+
 def get_collection(
-    db: Session, user: User, city: Optional[str] = None
+    db: Session, user: User, city: Optional[str] = None, *, exact_dates: bool = True
 ) -> BardexCollectionOut:
-    """Cartes actives + bars inactifs déjà capturés, masquage D9."""
+    """Cartes actives + bars inactifs déjà capturés, masquage D9.
+
+    La collection d'un autre utilisateur ne révèle que la date des captures
+    (jour UTC), pas l'heure exacte de passage (historique de localisation).
+    """
     query = (
         db.query(Bar, UserBarCapture.captured_at)
         .outerjoin(UserBarCapture, _capture_join(user.id))
@@ -120,7 +148,7 @@ def get_collection(
         cards.append(
             BardexCardOut(
                 **payload.model_dump(),
-                captured_at=captured_at,
+                captured_at=captured_at if exact_dates else _capture_date(captured_at),
                 active=bar.active,
             )
         )

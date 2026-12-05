@@ -35,14 +35,6 @@ def get_active_bar(db: Session, bar_id: str) -> Bar:
     return bar
 
 
-def get_bar(db: Session, bar_id: str) -> Bar:
-    """Bar existant, même désactivé (capture d'un apéro déjà lié)."""
-    bar = db.get(Bar, bar_id)
-    if bar is None:
-        raise BarNotFound("Bar introuvable")
-    return bar
-
-
 def assert_within_bar(bar: Bar, lat: float, lng: float) -> float:
     """Vérifie que la position est dans la zone du bar et renvoie la distance."""
     # Import tardif : apero_lifecycle importe ce module (cycle au chargement).
@@ -54,6 +46,22 @@ def assert_within_bar(bar: Bar, lat: float, lng: float) -> float:
     return distance
 
 
+def proximity_conflict(
+    bar_a: Optional[str], bar_b: Optional[str], distance: float
+) -> bool:
+    """D12 : deux bars distincts ne sont jamais en conflit.
+
+    Si les deux apéros portent un ``bar_id``, seul le même bar entre en
+    conflit ; sinon (bar absent ou lieu libre) la règle des 500 m s'applique.
+    """
+    # Import tardif : apero_lifecycle importe ce module (cycle au chargement).
+    from services.apero_lifecycle import MAX_START_DISTANCE_METERS
+
+    if bar_a is not None and bar_b is not None:
+        return bar_a == bar_b
+    return distance <= MAX_START_DISTANCE_METERS
+
+
 def capture_bar(
     db: Session, user: User, bar_id: str, apero_id: Optional[int]
 ) -> Optional[int]:
@@ -62,7 +70,8 @@ def capture_bar(
     Retourne l'id de la capture insérée, ou None si l'utilisateur possédait
     déjà la carte. La transaction reste ouverte à l'appelant.
     """
-    bar = get_bar(db, bar_id)
+    # La FK garantit l'existence du bar ; un bar désactivé reste capturable (T7).
+    bar = db.get(Bar, bar_id)
     statement = (
         insert(UserBarCapture)
         .values(

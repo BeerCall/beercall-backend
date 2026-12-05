@@ -1,5 +1,4 @@
 import os
-import re
 import uuid
 from typing import List
 
@@ -10,6 +9,7 @@ from db.database import SessionLocal
 
 from sqlalchemy.orm import Session
 
+from core.ids import parse_positive_sql_id
 from core.security import get_current_user
 from core.websocket import manager
 from db.database import get_db
@@ -19,7 +19,7 @@ from models.squad import Squad
 from models.user import User
 from schemas.apero import AperoDecline, WorldsResponse, ScheduledAperoCreate, ExcuseReactionState, ExcuseReactionUpdate
 from schemas.squad import SquadCreate, SquadDetailsResponse
-from services.apero_lifecycle import APERO_DURATION, MAX_START_DISTANCE_METERS, get_apero_for_squad, get_squad_member, validate_distance
+from services.apero_lifecycle import APERO_DURATION, get_apero_for_squad, get_squad_member
 from services.apero_lifecycle import AperoStartConflict, start_scheduled_apero_orchestrated
 from services.apero_lifecycle import schedule_apero
 from schemas.squad import SquadResponse, SquadJoin
@@ -30,7 +30,7 @@ from services.beer_call_participation import decline_beer_call as decline_beer_c
 from services.excuse_reactions import get_excuse_reaction_states, toggle_excuse_reaction
 from services.gamification import handle_ia_fraud, award_badge, check_and_award_ghost_badges, apply_apero_start_rewards, apply_beer_call_creation_rewards, apply_beer_call_join_rewards
 from services.notifications import send_push_notifications, notify_scheduled_apero, notify_started_scheduled_apero
-from services.photo_validation import is_drink_detected, calculate_geodistance, validate_image_file
+from services.photo_validation import is_drink_detected, validate_image_file
 from schemas.location import MemberLocationResponse
 from schemas.photo_comment import PhotoCommentCreate, PhotoCommentOut
 from services.photo_comments import (
@@ -49,20 +49,10 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 # IDs SQL `Integer` PostgreSQL : signé 32 bits. Les identifiants de route sont
-# strictement ASCII et bornés avant toute conversion, pour éviter aussi bien
-# les chiffres Unicode (`²`) que les dépassements d'`int` côté base.
-_POSITIVE_SQL_ID = re.compile(r"[1-9][0-9]*")
-MAX_SQL_INTEGER = 2_147_483_647
-
-
+# strictement ASCII et bornés avant toute conversion (cf. `core/ids.py`).
 def _parse_positive_sql_id(raw: str, detail: str) -> int:
-    # Refus AVANT int() : une chaîne de plus de 10 chiffres dépasse de toute
-    # façon l'Integer PostgreSQL et Python peut refuser la conversion au-delà
-    # de sa limite interne (~4300 chiffres).
-    if len(raw) > 10 or _POSITIVE_SQL_ID.fullmatch(raw) is None:
-        raise HTTPException(status_code=422, detail=detail)
-    number = int(raw)
-    if number > MAX_SQL_INTEGER:
+    number = parse_positive_sql_id(raw)
+    if number is None:
         raise HTTPException(status_code=422, detail=detail)
     return number
 
@@ -359,27 +349,18 @@ async def start_scheduled_beer_call(
     if apero.status != AperoStatus.SCHEDULED:
         raise HTTPException(status_code=409, detail="Cet apéro n'est plus programmé")
 
-    # Empêcher le démarrage si un apéro est déjà en cours au même endroit
-    active_aperos = db.query(Apero).filter(Apero.squad_id == squad_id, Apero.status == AperoStatus.ACTIVE).all()
-    for active_apero in active_aperos:
-        if calculate_geodistance(latitude, longitude, active_apero.latitude, active_apero.longitude) <= 500:
-            raise HTTPException(status_code=400, detail="Un apéro est déjà en cours à proximité")
-
-    distance = validate_distance(apero, latitude, longitude)
-    if distance > MAX_START_DISTANCE_METERS:
-        handle_ia_fraud(current_user, db)
-        db.commit()
-        raise HTTPException(status_code=403, detail=f"Tu es à {int(distance)}m, approche-toi à moins de 500m")
     file_bytes = await file.read()
     try:
         started = start_scheduled_apero_orchestrated(
-            db, apero, current_user.id, file_bytes, is_drink_detected,
-            (file.filename or 'jpg').split('.')[-1],
+            db, apero, current_user.id, latitude, longitude, file_bytes,
+            is_drink_detected, (file.filename or 'jpg').split('.')[-1],
         )
     except AperoStartConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 

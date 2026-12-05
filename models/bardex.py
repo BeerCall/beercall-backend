@@ -22,7 +22,6 @@ class Bar(Base):
 
     __tablename__ = "bars"
     __table_args__ = (
-        UniqueConstraint("city", "dex_num", name="uq_bars_city_dex_num"),
         CheckConstraint(
             "rarity IN ('common', 'rare', 'epic', 'legendary')",
             name="ck_bars_rarity",
@@ -37,7 +36,7 @@ class Bar(Base):
         Index("ix_bars_city_active", "city", "active"),
     )
 
-    id = Column(String(96), primary_key=True, index=True)
+    id = Column(String(96), primary_key=True)
     city = Column(String(64), nullable=False)
     dex_num = Column(String(16), nullable=False)
     name = Column(String(160), nullable=False)
@@ -85,7 +84,6 @@ class UserBarCapture(Base):
         Integer,
         ForeignKey("users.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     bar_id = Column(
         String(96),
