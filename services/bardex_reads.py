@@ -1,0 +1,176 @@
+"""Lectures Bardex : catalogue, collection masquée (D9) et révélations (T6).
+
+Les cartes non capturées par l'utilisateur concerné masquent les champs de
+découverte ; chaque lecture reste bornée (aucune requête par carte).
+"""
+from datetime import datetime, timezone
+from typing import List, Optional
+
+from sqlalchemy import func, or_
+from sqlalchemy.orm import Session
+from sqlalchemy.sql.elements import ColumnElement
+
+from models.bardex import Bar, UserBarCapture
+from models.user import User
+from schemas.bardex import (
+    BarOut,
+    BardexCardOut,
+    BardexCityOut,
+    BardexCityProgress,
+    BardexCollectionOut,
+    BardexRevealOut,
+)
+
+
+def _gradient(raw: str) -> List[str]:
+    """Décode la colonne `#a,#b,#c` en stops de dégradé."""
+    return [stop.strip() for stop in (raw or "").split(",") if stop.strip()]
+
+
+def _bar_out(bar: Bar, captured: bool) -> BarOut:
+    """Sérialise une carte ; D9 masque la découverte si non capturée."""
+    return BarOut(
+        id=bar.id,
+        dex_num=bar.dex_num,
+        name=bar.name,
+        address=bar.address,
+        district=bar.district,
+        city=bar.city,
+        type=bar.type,
+        icon=bar.icon,
+        rarity=bar.rarity,
+        rarity_label=bar.rarity_label,
+        gradient=_gradient(bar.gradient),
+        reward_pills=bar.reward_pills,
+        latitude=bar.latitude,
+        longitude=bar.longitude,
+        captured=captured,
+        concept_title=bar.concept_title if captured else None,
+        flavor_text=bar.flavor_text if captured else None,
+        artwork_url=bar.artwork_path if captured else None,
+        thumb_url=bar.thumb_path if captured else None,
+    )
+
+
+def _capture_join(user_id: int) -> ColumnElement[bool]:
+    return (UserBarCapture.bar_id == Bar.id) & (UserBarCapture.user_id == user_id)
+
+
+def list_bars(
+    db: Session, user_id: int, city: Optional[str] = None
+) -> List[BarOut]:
+    """Catalogue actif (tri dex_num), masqué pour les bars non capturés."""
+    query = (
+        db.query(Bar, UserBarCapture.id)
+        .outerjoin(UserBarCapture, _capture_join(user_id))
+        .filter(Bar.active.is_(True))
+    )
+    if city:
+        query = query.filter(Bar.city == city)
+    rows = query.order_by(Bar.city.asc(), Bar.dex_num.asc()).all()
+    return [_bar_out(bar, capture_id is not None) for bar, capture_id in rows]
+
+
+def list_cities(db: Session) -> List[BardexCityOut]:
+    """Villes et totaux de bars actifs."""
+    rows = (
+        db.query(Bar.city, func.count(Bar.id))
+        .filter(Bar.active.is_(True))
+        .group_by(Bar.city)
+        .order_by(Bar.city.asc())
+        .all()
+    )
+    return [BardexCityOut(city=city, total=total) for city, total in rows]
+
+
+def _city_progress(
+    db: Session, user_id: int, city: Optional[str] = None
+) -> List[BardexCityProgress]:
+    """Progression par ville, comptée sur les bars actifs uniquement (T7)."""
+    query = (
+        db.query(Bar.city, func.count(Bar.id), func.count(UserBarCapture.id))
+        .outerjoin(UserBarCapture, _capture_join(user_id))
+        .filter(Bar.active.is_(True))
+    )
+    if city:
+        query = query.filter(Bar.city == city)
+    rows = query.group_by(Bar.city).order_by(Bar.city.asc()).all()
+    return [
+        BardexCityProgress(city=row_city, captured=captured, total=total)
+        for row_city, total, captured in rows
+    ]
+
+
+def get_collection(
+    db: Session, user: User, city: Optional[str] = None
+) -> BardexCollectionOut:
+    """Cartes actives + bars inactifs déjà capturés, masquage D9."""
+    query = (
+        db.query(Bar, UserBarCapture.captured_at)
+        .outerjoin(UserBarCapture, _capture_join(user.id))
+        .filter(or_(Bar.active.is_(True), UserBarCapture.id.isnot(None)))
+    )
+    if city:
+        query = query.filter(Bar.city == city)
+    rows = query.order_by(Bar.city.asc(), Bar.dex_num.asc()).all()
+
+    cards = []
+    for bar, captured_at in rows:
+        payload = _bar_out(bar, captured_at is not None)
+        cards.append(
+            BardexCardOut(
+                **payload.model_dump(),
+                captured_at=captured_at,
+                active=bar.active,
+            )
+        )
+
+    cities = _city_progress(db, user.id, city)
+    return BardexCollectionOut(
+        user_id=user.id,
+        username=user.username,
+        captured=sum(entry.captured for entry in cities),
+        total=sum(entry.total for entry in cities),
+        cities=cities,
+        cards=cards,
+    )
+
+
+def list_pending_reveals(db: Session, user_id: int) -> List[BardexRevealOut]:
+    """Captures non révélées, triées par date de capture, carte complète."""
+    rows = (
+        db.query(UserBarCapture, Bar)
+        .join(Bar, Bar.id == UserBarCapture.bar_id)
+        .filter(
+            UserBarCapture.user_id == user_id,
+            UserBarCapture.revealed_at.is_(None),
+        )
+        .order_by(UserBarCapture.captured_at.asc(), UserBarCapture.id.asc())
+        .all()
+    )
+    return [
+        BardexRevealOut(
+            capture_id=capture.id,
+            captured_at=capture.captured_at,
+            reward_pills_awarded=capture.reward_pills_awarded,
+            bar=_bar_out(bar, True),
+        )
+        for capture, bar in rows
+    ]
+
+
+def mark_revealed(db: Session, user_id: int, capture_id: int) -> None:
+    """Marque une capture comme révélée (idempotent) ; LookupError si étrangère."""
+    capture = (
+        db.query(UserBarCapture)
+        .filter(
+            UserBarCapture.id == capture_id,
+            UserBarCapture.user_id == user_id,
+        )
+        .first()
+    )
+    if capture is None:
+        raise LookupError("Capture introuvable")
+    if capture.revealed_at is None:
+        capture.revealed_at = datetime.now(timezone.utc)
+        db.commit()
