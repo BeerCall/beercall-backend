@@ -14,7 +14,12 @@ from models.squad import Squad
 from models.user import User
 from datetime import datetime, timezone, timedelta
 from services.photo_validation import calculate_geodistance, is_drink_detected
-from services.gamification import handle_ia_fraud, apply_beer_call_creation_rewards
+from services.gamification import (
+    handle_ia_fraud,
+    apply_beer_call_creation_rewards,
+    trophy_ids,
+    trophies_gained,
+)
 from services.bardex_capture import (
     assert_within_bar,
     capture_bar,
@@ -418,11 +423,21 @@ def process_claimed_job(db_factory, job_id: uuid.UUID, owner_id: str):
                 db_finalize.add(creator_participant)
                 
                 user = db_finalize.query(User).filter(User.id == locked_job.creator_id).first()
+                # Trophées du flux, calculés seulement quand une carte est à capturer.
+                badges_before = (
+                    trophy_ids(user) if locked_job.bar_id is not None else None
+                )
                 apply_beer_call_creation_rewards(user, locked_job.squad_id, locked_job.location_name, db_finalize)
 
                 # T4 : capture dans la même transaction que la création, avant le commit.
                 if locked_job.bar_id is not None:
-                    capture_bar(db_finalize, user, locked_job.bar_id, new_apero.id)
+                    capture_bar(
+                        db_finalize,
+                        user,
+                        locked_job.bar_id,
+                        new_apero.id,
+                        trophies_awarded=trophies_gained(user, badges_before or set()),
+                    )
 
                 locked_job.status = BeerCallJobStatus.SUCCEEDED
                 
@@ -436,6 +451,8 @@ def process_claimed_job(db_factory, job_id: uuid.UUID, owner_id: str):
 
             elif final_status == BeerCallJobStatus.REJECTED:
                 locked_job.status = BeerCallJobStatus.REJECTED
+                # B-6 : la raison du refus est persistée pour le polling.
+                locked_job.reject_reason = error_message
                 user = db_finalize.query(User).filter(User.id == locked_job.creator_id).first()
                 if "Pas de boisson" in (error_message or ""):
                     handle_ia_fraud(user, db_finalize)
@@ -453,6 +470,8 @@ def process_claimed_job(db_factory, job_id: uuid.UUID, owner_id: str):
                 else:
                     locked_job.status = BeerCallJobStatus.PENDING
                     locked_job.owner_id = None
+                    # Un retry ne doit pas servir une raison de refus périmée.
+                    locked_job.reject_reason = None
                     
             elif final_status == BeerCallJobStatus.FAILED:
                 if locked_job.attempts >= 3:
@@ -460,6 +479,7 @@ def process_claimed_job(db_factory, job_id: uuid.UUID, owner_id: str):
                 else:
                     locked_job.status = BeerCallJobStatus.PENDING
                     locked_job.owner_id = None
+                    locked_job.reject_reason = None
 
             if locked_job.status in (BeerCallJobStatus.SUCCEEDED, BeerCallJobStatus.REJECTED, BeerCallJobStatus.FAILED):
                 job_event = RealtimeEvent(

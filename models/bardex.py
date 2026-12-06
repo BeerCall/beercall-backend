@@ -100,4 +100,8 @@ class UserBarCapture(Base):
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
     reward_pills_awarded = Column(Integer, nullable=False)
+    # Trophées (badges) gagnés par le flux qui a débloqué la carte.
+    trophies_awarded = Column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
     revealed_at = Column(DateTime(timezone=True), nullable=True)

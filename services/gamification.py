@@ -17,6 +17,16 @@ def award_badge(user: User, badge_id: str, db: Session):
             user.badges.append(badge)
 
 
+def trophy_ids(user: User) -> set[str]:
+    """Instantané des trophées (badges) déjà débloqués par l'utilisateur."""
+    return {badge.id for badge in user.badges}
+
+
+def trophies_gained(user: User, before: set[str]) -> int:
+    """Trophées (badges) nouvellement débloqués depuis un instantané."""
+    return sum(1 for badge in user.badges if badge.id not in before)
+
+
 def handle_ia_fraud(user: User, db: Session):
     user.capsules = max(0, user.capsules - 15)
     user.ia_fraud_count += 1

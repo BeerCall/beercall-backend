@@ -185,6 +185,7 @@ def list_pending_reveals(db: Session, user_id: int) -> List[BardexRevealOut]:
             capture_id=capture.id,
             captured_at=capture.captured_at,
             reward_pills_awarded=capture.reward_pills_awarded,
+            trophies_awarded=capture.trophies_awarded or 0,
             bar=_bar_out(bar, True),
         )
         for capture, bar in rows
@@ -262,9 +263,19 @@ def get_bar_stats(db: Session, bar_id: str, user_id: int) -> BardexBarStats:
         (count for row_user_id, _username, count in rows if row_user_id == user_id),
         0,
     )
+    # Même tri que le podium ; None si l'appelant n'a aucune visite du bar.
+    my_rank = next(
+        (
+            index + 1
+            for index, (row_user_id, _username, _count) in enumerate(rows)
+            if row_user_id == user_id
+        ),
+        None,
+    )
     return BardexBarStats(
         bar_id=bar_id,
         my_visits=my_visits,
         total_visitors=len(rows),
+        my_rank=my_rank,
         podium=podium,
     )

@@ -58,6 +58,7 @@ class BardexRevealOut(BaseModel):
     capture_id: int
     captured_at: datetime
     reward_pills_awarded: int
+    trophies_awarded: int = 0
     bar: BarOut
 
 
@@ -72,5 +73,7 @@ class BardexBarStats(BaseModel):
     bar_id: str
     my_visits: int
     total_visitors: int
+    # Rang de l'appelant dans le classement du bar (podium), None sans visite.
+    my_rank: Optional[int] = None
     podium: List[BardexPodiumEntry]
 

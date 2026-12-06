@@ -301,10 +301,15 @@ async def get_beer_call_job(
     if not job:
         raise HTTPException(status_code=404, detail="Job introuvable")
 
+    reject_reason = None
+    if job.status.value == "rejected":
+        # B-6 : raison métier persistée à la finalisation, sinon message générique historique.
+        reject_reason = job.reject_reason or "Désolé, aucune boisson détectée !"
+
     return {
         "id": str(job.id),
         "status": job.status.value,
-        "reject_reason": "Désolé, aucune boisson détectée !" if job.status.value == "rejected" else None
+        "reject_reason": reject_reason,
     }
 
 @router.post("/{squad_id}/scheduled-beer-calls/")

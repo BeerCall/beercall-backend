@@ -9,7 +9,13 @@ from models.apero import Apero, AperoParticipant, AperoStatus, ParticipationStat
 from models.squad import Squad
 from models.user import User
 from services.bardex_capture import capture_bar
-from services.gamification import apply_beer_call_join_rewards, award_badge, handle_ia_fraud
+from services.gamification import (
+    apply_beer_call_join_rewards,
+    award_badge,
+    handle_ia_fraud,
+    trophy_ids,
+    trophies_gained,
+)
 from services.photo_validation import calculate_geodistance
 
 
@@ -57,6 +63,7 @@ def join_beer_call(
     try:
         with open(file_path, "wb") as output:
             output.write(file_bytes)
+        badges_before = trophy_ids(user) if apero.bar_id is not None else None
         total_gained = apply_beer_call_join_rewards(user, apero, db)
         db.add(AperoParticipant(
             apero_id=apero_id, user_id=user.id,
@@ -64,7 +71,13 @@ def join_beer_call(
         ))
         # T4/T7 : capture du bar de l'apéro, même désactivé, avant le commit.
         if apero.bar_id is not None:
-            capture_bar(db, user, apero.bar_id, apero.id)
+            capture_bar(
+                db,
+                user,
+                apero.bar_id,
+                apero.id,
+                trophies_awarded=trophies_gained(user, badges_before or set()),
+            )
         db.commit()
         return total_gained
     except Exception as exc:

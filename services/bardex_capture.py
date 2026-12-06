@@ -63,12 +63,19 @@ def proximity_conflict(
 
 
 def capture_bar(
-    db: Session, user: User, bar_id: str, apero_id: Optional[int]
+    db: Session,
+    user: User,
+    bar_id: str,
+    apero_id: Optional[int],
+    trophies_awarded: int = 0,
 ) -> Optional[int]:
     """Insère la 1re capture du bar et crédite les capsules une seule fois.
 
-    Retourne l'id de la capture insérée, ou None si l'utilisateur possédait
-    déjà la carte. La transaction reste ouverte à l'appelant.
+    ``trophies_awarded`` est le gain de trophées (badges) du flux appelant,
+    calculé par celui-ci avec les récompenses existantes ; il reste sans effet
+    si la capture existait déjà. Retourne l'id de la capture insérée, ou None
+    si l'utilisateur possédait déjà la carte. La transaction reste ouverte à
+    l'appelant.
     """
     # La FK garantit l'existence du bar ; un bar désactivé reste capturable (T7).
     bar = db.get(Bar, bar_id)
@@ -79,6 +86,7 @@ def capture_bar(
             bar_id=bar.id,
             apero_id=apero_id,
             reward_pills_awarded=bar.reward_pills,
+            trophies_awarded=max(0, trophies_awarded),
         )
         .on_conflict_do_nothing(index_elements=["user_id", "bar_id"])
         .returning(UserBarCapture.id)

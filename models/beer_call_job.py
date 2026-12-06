@@ -28,6 +28,8 @@ class BeerCallJob(Base):
     longitude = Column(Float, nullable=False)
     location_name = Column(String, nullable=True)
     bar_id = Column(String(96), ForeignKey("bars.id", ondelete="RESTRICT"), nullable=True)
+    # Raison du refus métier persistée pour le polling (B-6).
+    reject_reason = Column(String(255), nullable=True)
     
     # Used for lease worker locking
     owner_id = Column(String(36), nullable=True)
