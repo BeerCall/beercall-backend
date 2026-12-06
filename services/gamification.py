@@ -47,11 +47,22 @@ def apply_apero_start_rewards(user: User, apero: Apero, db: Session):
         award_badge(user, "INCREVABLE", db)
 
 
-def apply_beer_call_creation_rewards(user: User, squad_id: int, location_name: str, db: Session):
-    previous_apero = db.query(Apero).filter(
-        Apero.squad_id == squad_id,
-        Apero.location_name == location_name
-    ).first()
+def apply_beer_call_creation_rewards(
+    user: User,
+    squad_id: int,
+    location_name: str,
+    db: Session,
+    bar_id: str | None = None,
+    exclude_apero_id: int | None = None,
+):
+    # Bonus « premier lieu » : premier passage de la squad dans ce bar (ou, sans
+    # bar, à ce nom d'apéro). L'apéro qui vient d'être créé est exclu, sinon il
+    # se trouve lui-même et le bonus n'est jamais accordé.
+    place = Apero.bar_id == bar_id if bar_id is not None else Apero.location_name == location_name
+    previous = db.query(Apero.id).filter(Apero.squad_id == squad_id, place)
+    if exclude_apero_id is not None:
+        previous = previous.filter(Apero.id != exclude_apero_id)
+    previous_apero = previous.first()
     bonus_explo = 20 if not previous_apero else 0
 
     user.capsules += (50 + bonus_explo)

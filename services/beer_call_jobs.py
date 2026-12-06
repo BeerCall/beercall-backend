@@ -427,7 +427,10 @@ def process_claimed_job(db_factory, job_id: uuid.UUID, owner_id: str):
                 db_finalize.add(creator_participant)
                 
                 user = db_finalize.query(User).filter(User.id == locked_job.creator_id).first()
-                apply_beer_call_creation_rewards(user, locked_job.squad_id, locked_job.location_name, db_finalize)
+                apply_beer_call_creation_rewards(
+                    user, locked_job.squad_id, locked_job.location_name, db_finalize,
+                    bar_id=locked_job.bar_id, exclude_apero_id=new_apero.id,
+                )
 
                 # T4 : capture dans la même transaction que la création, avant le commit.
                 if locked_job.bar_id is not None:
