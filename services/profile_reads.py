@@ -234,6 +234,19 @@ def get_profile_aggregates(
     )
 
 
+def get_profile_score(db: Session, user: User) -> int:
+    """Score de prestige affiché par `profile.score`.
+
+    Même formule canonique (`compute_score`) et mêmes comptes que
+    `get_profile_aggregates`. L'autoflush étant désactivé sur les sessions du
+    projet, l'appelant flushe les lignes en attente avant la relecture « après ».
+    """
+    insp = sa_inspect(user)
+    user_id = insp.identity[0] if insp is not None and insp.identity else user.id
+    created, joined, declined, fraud = get_basic_counts(db, user_id)
+    return compute_score(created=created, joined=joined, declined=declined, fraud=fraud)
+
+
 def get_guest_profile_aggregates() -> ProfileAggregates:
     """Aggregates for unauthenticated guest profile."""
     return ProfileAggregates(

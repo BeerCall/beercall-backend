@@ -13,12 +13,8 @@ from models.user import User
 from schemas.apero import ScheduledAperoCreate
 from services.bardex_capture import capture_bar, get_active_bar, proximity_conflict
 from services.photo_validation import calculate_geodistance
-from services.gamification import (
-    apply_apero_start_rewards,
-    handle_ia_fraud,
-    trophy_ids,
-    trophies_gained,
-)
+from services.gamification import apply_apero_start_rewards, handle_ia_fraud
+from services.profile_reads import get_profile_score
 
 APERO_DURATION = timedelta(hours=4)
 MAX_START_DISTANCE_METERS = 500
@@ -187,19 +183,29 @@ def start_scheduled_apero_orchestrated(
     try:
         with open(file_path, "wb") as output:
             output.write(file_bytes)
+        # Gain de trophées = hausse du score de prestige du flux, mesurée avant
+        # l'ajout de la participation et après les récompenses (flush explicite).
+        score_before = (
+            get_profile_score(db, user) if apero.bar_id is not None else None
+        )
         started, result = start_scheduled_apero(db, apero.id, user_id, file_path)
         if started is None:
             raise AperoStartConflict("Cet apéro a déjà été démarré")
-        badges_before = trophy_ids(user) if started.bar_id is not None else None
         apply_apero_start_rewards(user, started, db)
         # T4/T7 : capture du bar lié à l'apéro, même désactivé, avant le commit unique.
         if started.bar_id is not None:
+            # autoflush est désactivé : flush explicite avant la relecture.
+            db.flush()
             capture_bar(
                 db,
                 user,
                 started.bar_id,
                 started.id,
-                trophies_awarded=trophies_gained(user, badges_before or set()),
+                trophies_awarded=max(
+                    0,
+                    get_profile_score(db, user)
+                    - (score_before if score_before is not None else 0),
+                ),
             )
         db.commit()
         return started

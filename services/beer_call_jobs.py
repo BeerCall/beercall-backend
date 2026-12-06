@@ -14,12 +14,8 @@ from models.squad import Squad
 from models.user import User
 from datetime import datetime, timezone, timedelta
 from services.photo_validation import calculate_geodistance, is_drink_detected
-from services.gamification import (
-    handle_ia_fraud,
-    apply_beer_call_creation_rewards,
-    trophy_ids,
-    trophies_gained,
-)
+from services.gamification import handle_ia_fraud, apply_beer_call_creation_rewards
+from services.profile_reads import get_profile_score
 from services.bardex_capture import (
     assert_within_bar,
     capture_bar,
@@ -392,6 +388,14 @@ def process_claimed_job(db_factory, job_id: uuid.UUID, owner_id: str):
                         error_message = f"Un Beer Call est déjà en cours tout près ({int(distance)}m) ! Rejoins-le plutôt."
             
             if final_status == BeerCallJobStatus.SUCCEEDED:
+                # Gain de trophées = hausse du score de prestige du flux. Mesuré
+                # avant la mutation (apéro + participation) et après, récompenses
+                # incluses ; la relecture suit un flush explicite (autoflush off).
+                score_before = (
+                    get_profile_score(db_finalize, locked_user)
+                    if locked_job.bar_id is not None
+                    else None
+                )
                 # Promotion photo
                 os.makedirs("uploads/aperos", exist_ok=True)
                 apero_photo_path = f"uploads/aperos/{locked_job.id}.jpg" # we assume JPG or fallback, but let's use job.id for uniqueness
@@ -423,20 +427,22 @@ def process_claimed_job(db_factory, job_id: uuid.UUID, owner_id: str):
                 db_finalize.add(creator_participant)
                 
                 user = db_finalize.query(User).filter(User.id == locked_job.creator_id).first()
-                # Trophées du flux, calculés seulement quand une carte est à capturer.
-                badges_before = (
-                    trophy_ids(user) if locked_job.bar_id is not None else None
-                )
                 apply_beer_call_creation_rewards(user, locked_job.squad_id, locked_job.location_name, db_finalize)
 
                 # T4 : capture dans la même transaction que la création, avant le commit.
                 if locked_job.bar_id is not None:
+                    # autoflush est désactivé : flush explicite avant la relecture.
+                    db_finalize.flush()
                     capture_bar(
                         db_finalize,
                         user,
                         locked_job.bar_id,
                         new_apero.id,
-                        trophies_awarded=trophies_gained(user, badges_before or set()),
+                        trophies_awarded=max(
+                            0,
+                            get_profile_score(db_finalize, user)
+                            - (score_before if score_before is not None else 0),
+                        ),
                     )
 
                 locked_job.status = BeerCallJobStatus.SUCCEEDED

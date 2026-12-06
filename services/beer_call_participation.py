@@ -9,13 +9,8 @@ from models.apero import Apero, AperoParticipant, AperoStatus, ParticipationStat
 from models.squad import Squad
 from models.user import User
 from services.bardex_capture import capture_bar
-from services.gamification import (
-    apply_beer_call_join_rewards,
-    award_badge,
-    handle_ia_fraud,
-    trophy_ids,
-    trophies_gained,
-)
+from services.gamification import apply_beer_call_join_rewards, award_badge, handle_ia_fraud
+from services.profile_reads import get_profile_score
 from services.photo_validation import calculate_geodistance
 
 
@@ -63,7 +58,11 @@ def join_beer_call(
     try:
         with open(file_path, "wb") as output:
             output.write(file_bytes)
-        badges_before = trophy_ids(user) if apero.bar_id is not None else None
+        # Gain de trophées = hausse du score de prestige du flux, mesurée avant
+        # la récompense puis après l'ajout de la participation (flush explicite).
+        score_before = (
+            get_profile_score(db, user) if apero.bar_id is not None else None
+        )
         total_gained = apply_beer_call_join_rewards(user, apero, db)
         db.add(AperoParticipant(
             apero_id=apero_id, user_id=user.id,
@@ -71,12 +70,18 @@ def join_beer_call(
         ))
         # T4/T7 : capture du bar de l'apéro, même désactivé, avant le commit.
         if apero.bar_id is not None:
+            # autoflush est désactivé : flush explicite avant la relecture.
+            db.flush()
             capture_bar(
                 db,
                 user,
                 apero.bar_id,
                 apero.id,
-                trophies_awarded=trophies_gained(user, badges_before or set()),
+                trophies_awarded=max(
+                    0,
+                    get_profile_score(db, user)
+                    - (score_before if score_before is not None else 0),
+                ),
             )
         db.commit()
         return total_gained
