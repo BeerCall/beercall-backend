@@ -7,7 +7,8 @@ domaine sont `ValueError` (année invalide), `LookupError` (squad inconnue) et
 """
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
-from typing import Dict, List, Optional, Sequence, Tuple
+from functools import lru_cache
+from typing import Dict, FrozenSet, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo, available_timezones
 
 from sqlalchemy import func
@@ -88,8 +89,6 @@ class _JoinedApero(_AperoRow):
 
 
 def _as_utc(value: datetime) -> datetime:
-    if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc)
 
 
@@ -97,9 +96,14 @@ def _local(value: datetime, period: _Period) -> datetime:
     return _as_utc(value).astimezone(period.zone)
 
 
+@lru_cache(maxsize=1)
+def _available_timezones() -> FrozenSet[str]:
+    return frozenset(available_timezones())
+
+
 def _resolve_timezone(tz: Optional[str]) -> str:
     """Fuseau IANA demandé, repli silencieux sur Europe/Paris."""
-    if tz and tz in available_timezones():
+    if tz and tz in _available_timezones():
         return tz
     return DEFAULT_TIMEZONE
 
@@ -165,7 +169,7 @@ def _is_closed(row: _AperoRow, as_of: datetime) -> bool:
     return _effective_end(row) <= as_of
 
 
-def _joined_aperos(db: Session, user_id: int) -> List[_JoinedApero]:
+def _joined_aperos(db: Session, user_id: int, period: _Period) -> List[_JoinedApero]:
     rows = (
         db.query(
             Apero.id,
@@ -187,6 +191,8 @@ def _joined_aperos(db: Session, user_id: int) -> List[_JoinedApero]:
             AperoParticipant.status == ParticipationStatus.JOINED,
             Apero.status.in_(COUNTED_STATUSES),
             Apero.started_at.isnot(None),
+            Apero.started_at >= period.start,
+            Apero.started_at < period.end,
         )
         .all()
     )
@@ -209,7 +215,26 @@ def _joined_aperos(db: Session, user_id: int) -> List[_JoinedApero]:
     ]
 
 
-def _squad_aperos(db: Session, squad_ids: Sequence[int]) -> List[_AperoRow]:
+def _joined_started_at(db: Session, user_id: int) -> List[datetime]:
+    """Dates de début (distinctes) de tous les apéros rejoints, pour available_years."""
+    rows = (
+        db.query(Apero.started_at)
+        .join(AperoParticipant, AperoParticipant.apero_id == Apero.id)
+        .filter(
+            AperoParticipant.user_id == user_id,
+            AperoParticipant.status == ParticipationStatus.JOINED,
+            Apero.status.in_(COUNTED_STATUSES),
+            Apero.started_at.isnot(None),
+        )
+        .distinct()
+        .all()
+    )
+    return [row[0] for row in rows]
+
+
+def _squad_aperos(
+    db: Session, squad_ids: Sequence[int], period: _Period
+) -> List[_AperoRow]:
     if not squad_ids:
         return []
     rows = (
@@ -229,6 +254,8 @@ def _squad_aperos(db: Session, squad_ids: Sequence[int]) -> List[_AperoRow]:
             Apero.squad_id.in_(list(squad_ids)),
             Apero.status.in_(COUNTED_STATUSES),
             Apero.started_at.isnot(None),
+            Apero.started_at >= period.start,
+            Apero.started_at < period.end,
         )
         .all()
     )
@@ -316,14 +343,11 @@ def _streaks(
     squad_by_id: Dict[int, Squad],
 ) -> Tuple[Optional[RecapStreak], Optional[RecapStreak], int]:
     """Séries de présence et de dodo, par squad, sur les apéros éligibles de l'année."""
-    rows = _squad_aperos(db, list(origins))
+    rows = _squad_aperos(db, list(origins), period)
     statuses = _statuses_for(db, user_id, [row.apero_id for row in rows])
     per_squad: Dict[int, List[_AperoRow]] = {}
     for row in rows:
-        origin = origins[row.squad_id]
-        if not (period.start <= row.started_at < period.end):
-            continue
-        if row.created_at < origin:
+        if row.created_at < origins[row.squad_id]:
             continue
         per_squad.setdefault(row.squad_id, []).append(row)
 
@@ -411,12 +435,7 @@ def _rush_week(year_joined: Sequence[_JoinedApero], period: _Period) -> Optional
         local = _local_date(row.started_at, period)
         monday = local - timedelta(days=local.weekday())
         buckets[monday] = buckets.get(monday, 0) + 1
-    best_monday: Optional[date] = None
-    for monday in sorted(buckets):
-        if best_monday is None or buckets[monday] > buckets[best_monday]:
-            best_monday = monday
-    if best_monday is None:
-        return None
+    best_monday = min(buckets, key=lambda monday: (-buckets[monday], monday))
     start = max(best_monday, date(period.year, 1, 1))
     end = min(best_monday + timedelta(days=6), date(period.year, 12, 31))
     return RecapRushWeek(
@@ -433,12 +452,7 @@ def _peak_day(year_joined: Sequence[_JoinedApero], period: _Period) -> Optional[
     for row in year_joined:
         local = _local_date(row.started_at, period)
         buckets[local] = buckets.get(local, 0) + 1
-    best_day: Optional[date] = None
-    for local in sorted(buckets):
-        if best_day is None or buckets[local] > buckets[best_day]:
-            best_day = local
-    if best_day is None:
-        return None
+    best_day = min(buckets, key=lambda local: (-buckets[local], local))
     return RecapPeakDay(date=best_day.isoformat(), apero_count=buckets[best_day])
 
 
@@ -552,15 +566,12 @@ def _bardex(
         .filter(
             UserBarCapture.user_id == user_id,
             UserBarCapture.revealed_at.isnot(None),
-            UserBarCapture.captured_at.isnot(None),
+            UserBarCapture.captured_at >= period.start,
+            UserBarCapture.captured_at < period.end,
         )
         .all()
     )
-    in_year = [
-        (capture, bar)
-        for capture, bar in rows
-        if period.start <= _as_utc(capture.captured_at) < period.end
-    ]
+    in_year = list(rows)
     if not in_year:
         return RecapBardex(capture_count=0, best_card=None)
     in_year.sort(
@@ -616,9 +627,7 @@ def _hibernation(
 
 def _place_name(row: _AperoRow, bars_by_id: Dict[str, Bar]) -> Optional[str]:
     if row.bar_id:
-        bar = bars_by_id.get(row.bar_id)
-        if bar is not None:
-            return bar.name
+        return bars_by_id[row.bar_id].name
     return row.location_name
 
 
@@ -642,10 +651,7 @@ def get_personal_recap(
     tz: Optional[str],
 ) -> PersonalRecap:
     period = _build_period(year, _resolve_timezone(tz))
-    all_joined = _joined_aperos(db, user.id)
-    year_joined = [
-        row for row in all_joined if period.start <= row.started_at < period.end
-    ]
+    year_joined = _joined_aperos(db, user.id, period)
     origins = _squad_origins(db, user.id)
 
     my_squad_ids = [squad.id for squad in user.squads]
@@ -740,14 +746,12 @@ def get_personal_recap(
             AperoParticipant.status == ParticipationStatus.DECLINED,
             Apero.status.in_(COUNTED_STATUSES),
             Apero.started_at.isnot(None),
+            Apero.started_at >= period.start,
+            Apero.started_at < period.end,
         )
         .all()
     )
-    declined_count = sum(
-        1
-        for (started_at,) in declined_rows
-        if period.start <= _as_utc(started_at) < period.end
-    )
+    declined_count = len(declined_rows)
 
     ordered = sorted(year_joined, key=lambda row: (row.started_at, row.apero_id))
     first_apero = _moment(ordered[0], bars_by_id, squad_by_id, period) if ordered else None
@@ -765,10 +769,23 @@ def get_personal_recap(
     )
 
     joined_years = {
-        _local_date(row.started_at, period).year for row in all_joined
+        _local_date(started_at, period).year
+        for started_at in _joined_started_at(db, user.id)
     }
     available_years = sorted(
         (value for value in joined_years if value >= MIN_YEAR), reverse=True
+    )
+    hosted_count = (
+        db.query(func.count(Apero.id))
+        .filter(
+            Apero.creator_id == user.id,
+            Apero.status.in_(COUNTED_STATUSES),
+            Apero.started_at.isnot(None),
+            Apero.started_at >= period.start,
+            Apero.started_at < period.end,
+        )
+        .scalar()
+        or 0
     )
 
     return PersonalRecap(
@@ -778,7 +795,7 @@ def get_personal_recap(
         squads=squads,
         totals=RecapTotals(
             apero_count=len(year_joined),
-            hosted_count=sum(1 for row in year_joined if row.creator_id == user.id),
+            hosted_count=hosted_count,
             declined_count=declined_count,
             unanswered_count=unanswered_count,
             night_count=night_count,
@@ -823,11 +840,7 @@ def get_squad_recap(
     if not any(member.id == current_user.id for member in members):
         raise PermissionError("Tu ne fais pas partie de cette Squad")
 
-    counted = [
-        row
-        for row in _squad_aperos(db, [squad_id])
-        if period.start <= row.started_at < period.end
-    ]
+    counted = _squad_aperos(db, [squad_id], period)
     counted_ids = {row.apero_id for row in counted}
     started_by_apero = {row.apero_id: row.started_at for row in counted}
 
@@ -927,16 +940,15 @@ def get_squad_recap(
         .filter(
             user_skins.c.user_id.in_(member_ids),
             Skin.price_caps > 0,
+            user_skins.c.unlocked_at.isnot(None),
+            user_skins.c.unlocked_at >= period.start,
+            user_skins.c.unlocked_at < period.end,
         )
         .all()
     )
     for member_id, unlocked_at, price_caps in purchase_rows:
-        if unlocked_at is None:
-            continue
         unlocked = _as_utc(unlocked_at)
         if unlocked <= created_at[member_id] + timedelta(minutes=2):
-            continue
-        if not (period.start <= unlocked < period.end):
             continue
         capsules[member_id] = capsules.get(member_id, 0) + price_caps
         item_counts[member_id] = item_counts.get(member_id, 0) + 1
