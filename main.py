@@ -22,6 +22,7 @@ from api.v1.invitations import router as invitations_router
 from api.v1.reactions import router as reactions_router
 from api.v1.chat_messages import router as chat_messages_router
 from api.v1.bardex import router as bardex_router
+from api.v1.recap import router as recap_router
 from db.database import Base
 from db.database import engine, SessionLocal
 from models import gamification
@@ -142,6 +143,7 @@ app.include_router(games_router, prefix="/api/aperos", tags=["Games"])
 app.include_router(user_router, prefix="/api/auth", tags=["Authentication"])
 app.include_router(health_router, prefix="/api/health", tags=["Health"])
 app.include_router(bardex_router, prefix="/api/bardex", tags=["Bardex"])
+app.include_router(recap_router, prefix="/api/recap", tags=["Recap"])
 
 # S'assurer que le dossier existe pour éviter un crash au démarrage
 os.makedirs("uploads/aperos", exist_ok=True)
