@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "city": "Bordeaux",
-  "generatedAt": "2026-12-11T16:04:51.874Z",
+  "generatedAt": "2026-12-11T23:00:53.579Z",
   "bars": [
     {
       "id": "a-cocktail-collective",
@@ -6146,6 +6146,30 @@
       "flavorText": "Banane gominée, chrome et néons roses : le repaire fifties de Talence fait vibrer le jukebox.",
       "artwork": "/bardex/cards/l-edwood-cafe.webp",
       "thumb": "/bardex/thumbs/l-edwood-cafe.webp"
+    },
+    {
+      "id": "steam-pub",
+      "dexNum": "#257",
+      "name": "STEAM PUB",
+      "address": "27 Rue François Arago",
+      "lat": 44.856054,
+      "lng": -0.671876,
+      "district": "Mérignac",
+      "city": "Bordeaux",
+      "type": "Pub",
+      "icon": "🍻",
+      "rarity": "epic",
+      "rarityLabel": "ÉPIQUE",
+      "gradient": [
+        "#92400e",
+        "#c2410c",
+        "#f59e0b"
+      ],
+      "rewardPills": 160,
+      "conceptTitle": "Bulldog à Vapeur",
+      "flavorText": "Engrenages en laiton et jets de vapeur : ce pub steampunk de Mérignac sert la pinte sous pression.",
+      "artwork": "/bardex/cards/steam-pub.webp",
+      "thumb": "/bardex/thumbs/steam-pub.webp"
     }
   ]
 }
