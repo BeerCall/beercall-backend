@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "city": "Bordeaux",
-  "generatedAt": "2026-12-05T16:12:25.108Z",
+  "generatedAt": "2026-12-11T23:00:53.579Z",
   "bars": [
     {
       "id": "a-cocktail-collective",
@@ -6098,6 +6098,78 @@
       "flavorText": "Ce gramophone d'époque mixe vieux sillons dorés et bulles rétro sur le zinc bordelais.",
       "artwork": "/bardex/cards/vintage-bar.webp",
       "thumb": "/bardex/thumbs/vintage-bar.webp"
+    },
+    {
+      "id": "les-halles-de-talence",
+      "dexNum": "#255",
+      "name": "LES HALLES DE TALENCE",
+      "address": "316 bis Cours de la Libération, Place Alcala de Hénarès",
+      "lat": 44.811915,
+      "lng": -0.590592,
+      "district": "Talence",
+      "city": "Bordeaux",
+      "type": "Tapas & Festif",
+      "icon": "🍷",
+      "rarity": "epic",
+      "rarityLabel": "ÉPIQUE",
+      "gradient": [
+        "#be123c",
+        "#ea580c",
+        "#fbbf24"
+      ],
+      "rewardPills": 160,
+      "conceptTitle": "Coq Chef des Halles",
+      "flavorText": "Béret rouge vissé sous la verrière de Talence, il fait tourner planches, verres et pintes.",
+      "artwork": "/bardex/cards/les-halles-de-talence.webp",
+      "thumb": "/bardex/thumbs/les-halles-de-talence.webp"
+    },
+    {
+      "id": "l-edwood-cafe",
+      "dexNum": "#256",
+      "name": "L'EDWOOD CAFÉ",
+      "address": "1 Place Alcala de Hénarès",
+      "lat": 44.812328,
+      "lng": -0.590132,
+      "district": "Talence",
+      "city": "Bordeaux",
+      "type": "Pub",
+      "icon": "🎸",
+      "rarity": "epic",
+      "rarityLabel": "ÉPIQUE",
+      "gradient": [
+        "#581c87",
+        "#86198f",
+        "#ec4899"
+      ],
+      "rewardPills": 150,
+      "conceptTitle": "Diner Rockabilly 50s",
+      "flavorText": "Banane gominée, chrome et néons roses : le repaire fifties de Talence fait vibrer le jukebox.",
+      "artwork": "/bardex/cards/l-edwood-cafe.webp",
+      "thumb": "/bardex/thumbs/l-edwood-cafe.webp"
+    },
+    {
+      "id": "steam-pub",
+      "dexNum": "#257",
+      "name": "STEAM PUB",
+      "address": "27 Rue François Arago",
+      "lat": 44.856054,
+      "lng": -0.671876,
+      "district": "Mérignac",
+      "city": "Bordeaux",
+      "type": "Pub",
+      "icon": "🍻",
+      "rarity": "epic",
+      "rarityLabel": "ÉPIQUE",
+      "gradient": [
+        "#92400e",
+        "#c2410c",
+        "#f59e0b"
+      ],
+      "rewardPills": 160,
+      "conceptTitle": "Bulldog à Vapeur",
+      "flavorText": "Engrenages en laiton et jets de vapeur : ce pub steampunk de Mérignac sert la pinte sous pression.",
+      "artwork": "/bardex/cards/steam-pub.webp",
+      "thumb": "/bardex/thumbs/steam-pub.webp"
     }
   ]
 }
